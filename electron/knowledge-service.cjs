@@ -3,9 +3,10 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { randomUUID } = require('node:crypto');
 const { scan, readDocument, chunks, hash } = require('./knowledge-files.cjs');
+const { extractHotwords } = require('./speech-language.cjs');
 function createKnowledgeService({ dataDirectory, root, ask, onProgress = () => {} }) {
   const file = path.join(dataDirectory, 'knowledge-base', 'store.json');
-  let store = { version: 1, directories: [] }, index, task = null, writes = Promise.resolve();
+  let store = { version: 1, directories: [] }, index, hotwords, task = null, writes = Promise.resolve();
   let progress = { busy: false, message: '请选择需要了解的目录', done: 0, total: 0 };
   const ready = (async () => {
     try {
@@ -28,6 +29,7 @@ function createKnowledgeService({ dataDirectory, root, ask, onProgress = () => {
       documents.push({ ...c, source: (d.label + '/' + f.relative).replace(/\\/g, '/').slice(0, 180) });
     }
     index = new KnowledgeIndex(documents);
+    hotwords = null;
   }
   function emit(value) { progress = { ...progress, ...value }; onProgress({ ...progress }); }
   async function save() {
@@ -48,6 +50,11 @@ function createKnowledgeService({ dataDirectory, root, ask, onProgress = () => {
   }
   return {
     async list() { await ready; return publicState(); },
+    async getHotwordTerms() {
+      await ready;
+      hotwords ??= extractHotwords(index.documents);
+      return [...hotwords];
+    },
     async add(selected) {
       await ready; if (task) throw new Error('请先取消或等待当前导入完成');
       let real, stat;

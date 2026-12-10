@@ -1,56 +1,59 @@
-// This stage only collects candidate audio. The local native Silero model
-// makes the speech decision before any transcription or automatic question.
+const OUTPUT_RATE = 16000;
+const FRAME = 1536;
+const CREDITS = 8;
+
+// The worker keeps the pre-roll and decides where speech begins and ends.
+// This processor preserves the sample clock across render quanta and frames.
 class VoiceChunks extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.samples = new Float32Array(Math.round(sampleRate * 12));
-    this.prefix = new Float32Array(Math.round(sampleRate * 0.32));
-    this.prefixLength = this.prefixEnd = this.length = this.above = this.silence = 0;
-    this.floor = 0.00045;
+    this.pcm = new Int16Array(FRAME);
+    this.used = this.phase = this.sum = 0;
+    this.credits = CREDITS;
+    this.endSample = null;
+    this.stopped = false;
+    this.port.onmessage = ({ data }) => {
+      if (data.type === 'credit') this.credits = Math.min(CREDITS, this.credits + 1);
+      if (data.type === 'flush') {
+        if (this.used && !this.stopped) this.emit();
+        this.port.postMessage({ type: 'flushed', id: data.id });
+      }
+    };
   }
-  remember(frame) {
-    for (const sample of frame) {
-      this.prefix[this.prefixEnd] = sample;
-      this.prefixEnd = (this.prefixEnd + 1) % this.prefix.length;
+  emit() {
+    if (!this.credits) {
+      this.stopped = true;
+      this.port.postMessage({ type: 'overflow' });
+      return;
     }
-    this.prefixLength = Math.min(this.prefix.length, this.prefixLength + frame.length);
+    this.credits--;
+    const pcm = this.used === FRAME ? this.pcm : this.pcm.slice(0, this.used);
+    this.port.postMessage({
+      type: 'frame', pcm: pcm.buffer, startSample: this.endSample - this.used, endSample: this.endSample,
+    }, [pcm.buffer]);
+    this.pcm = new Int16Array(FRAME);
+    this.used = 0;
   }
-  begin(threshold) {
-    const start = (this.prefixEnd + this.prefix.length - this.prefixLength) % this.prefix.length;
-    for (let i = 0; i < this.prefixLength; i++) this.samples[i] = this.prefix[(start + i) % this.prefix.length];
-    this.length = this.prefixLength; this.threshold = threshold;
-  }
-  emit(endFrame) {
-    const outputLength = Math.floor(this.length * 16000 / sampleRate), pcm = new Int16Array(outputLength);
-    for (let i = 0; i < outputLength; i++) {
-      const from = Math.floor(i * sampleRate / 16000), to = Math.min(this.length, Math.max(from + 1, Math.floor((i + 1) * sampleRate / 16000)));
-      let sum = 0; for (let j = from; j < to; j++) sum += this.samples[j];
-      pcm[i] = Math.round(Math.max(-1, Math.min(1, sum / (to - from))) * 32767);
-    }
-    const endSample = Math.floor(endFrame * 16000 / sampleRate);
-    this.port.postMessage({ pcm: pcm.buffer, startSample: endSample - outputLength, endSample }, [pcm.buffer]);
-    this.length = this.above = this.silence = this.prefixLength = this.prefixEnd = 0;
-  }
-  process(inputs) {
-    const frame = inputs[0]?.[0], count = frame?.length;
-    if (!count) return true;
-    let energy = 0;
-    for (const sample of frame) energy += sample ** 2;
-    const rms = Math.sqrt(energy / count);
-    if (!this.length) {
-      const onset = Math.max(0.00125, this.floor * 2.6);
-      this.remember(frame);
-      if (rms > onset) this.above += count;
-      else { this.above = 0; this.floor += (rms - this.floor) * (rms < this.floor ? 0.04 : 0.004); }
-      if (this.above >= sampleRate * 0.032) this.begin(Math.max(0.0008, onset * 0.64));
-    } else {
-      this.silence = rms > this.threshold ? 0 : this.silence + count;
-      const written = Math.min(count, this.samples.length - this.length);
-      this.samples.set(frame.subarray(0, written), this.length);
-      this.length += written;
-      // Prefer a natural boundary in a long utterance; always bound memory.
-      if (this.length === this.samples.length || this.silence >= sampleRate * 0.76 ||
-          (this.length >= sampleRate * 10 && this.silence >= sampleRate * 0.22)) this.emit(currentFrame + written);
+  process(inputs, outputs) {
+    if (this.stopped) return true;
+    const samples = inputs[0]?.[0];
+    const count = samples?.length || outputs[0]?.[0]?.length || 128;
+    this.endSample ??= Math.ceil(currentFrame * OUTPUT_RATE / sampleRate);
+    for (let i = 0; i < count && !this.stopped; i++) {
+      const sample = samples?.[i] || 0;
+      let time = OUTPUT_RATE;
+      while (time > 0) {
+        const weight = Math.min(time, sampleRate - this.phase);
+        this.sum += sample * weight;
+        this.phase += weight;
+        time -= weight;
+        if (this.phase !== sampleRate) continue;
+        this.pcm[this.used++] = Math.round(Math.max(-1, Math.min(1, this.sum / sampleRate)) * 32767);
+        this.phase = this.sum = 0;
+        this.endSample++;
+        if (this.used === FRAME) this.emit();
+        if (this.stopped) break;
+      }
     }
     return true;
   }

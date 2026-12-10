@@ -31,6 +31,12 @@ test('release-page IPC accepts only the app main frame and always uses a fixed H
   for (const name of ['desktop:model-run', 'desktop:model-cancel', 'desktop:knowledge-list', 'desktop:knowledge-update', 'desktop:knowledge-remove', 'desktop:knowledge-search', 'desktop:knowledge-cancel']) {
     assert.throws(() => handlers.get(name)({ sender: {}, senderFrame: frame }, {}), /Untrusted/);
   }
+  const speech = [...handlers].filter(([name]) => name.startsWith('desktop:speech-'));
+  assert.equal(speech.length, 10);
+  for (const [, handle] of speech) {
+    assert.throws(() => handle({ sender: {}, senderFrame: frame }, {}), /Untrusted/);
+  }
+  assert.match(source, /utilityProcess\.fork\(path\.join\(__dirname, 'speech-worker\.cjs'\)/u);
 });
 
 test('allows legacy and modern display permission while separating microphone and camera', () => {

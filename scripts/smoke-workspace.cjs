@@ -100,9 +100,97 @@ app.whenReady().then(async () => {
   const safeAreas = await evaluate(phone, `(()=>{const root=document.documentElement;try{root.style.setProperty('--safe-area-inset-top','24px');root.style.setProperty('--safe-area-inset-bottom','16px');const title=document.querySelector('.topbar').getBoundingClientRect(),nav=document.querySelector('#mobile-view .bottom-nav').getBoundingClientRect();if(title.top<24||nav.bottom>innerHeight-15)throw new Error('System bars overlap the workspace');return true;}finally{root.style.removeProperty('--safe-area-inset-top');root.style.removeProperty('--safe-area-inset-bottom');}})()`);
   // Loading the production worklet is part of the check; this catches build URL/CSP failures.
   const worklet = await evaluate(desktop, `(async()=>{const ctx=new AudioContext({sampleRate:16000});const source=await fetch('/').then(r=>r.text());const entry=source.match(/src="([^\"]+assets[^\"]+\.js)"/)[1];const bundle=await fetch(entry).then(r=>r.text());const uri=bundle.match(new RegExp('data:(?:text|application)/javascript;base64,[A-Za-z0-9+/=]+'))?.[0];if(!uri)throw new Error('Production worklet missing');await ctx.audioWorklet.addModule(uri);const processor=new AudioWorkletNode(ctx,'pairo-voice-chunks');processor.disconnect();await ctx.close();return true;})()`);
-  console.log(JSON.stringify({ ...checks, navigationKeepsRoom: true, portraitFits: true, systemBarInsets: safeAreas, desktopSilent: true, productionWorklet: worklet, ...layout, consoleErrors: errors }));
-  await fs.writeFile(path.join(output, 'workspace-result.json'), JSON.stringify({ ...checks, systemBarInsets: safeAreas, layout, errors }, null, 2));
+  const prompterScroll = await testPrompterScroll(desktop, phone, evaluate);
+  console.log(JSON.stringify({ ...checks, ...prompterScroll, navigationKeepsRoom: true, portraitFits: true, systemBarInsets: safeAreas, desktopSilent: true, productionWorklet: worklet, ...layout, consoleErrors: errors }));
+  await fs.writeFile(path.join(output, 'workspace-result.json'), JSON.stringify({ ...checks, ...prompterScroll, systemBarInsets: safeAreas, layout, errors }, null, 2));
   clearTimeout(deadline); desktop.destroy(); phone.destroy();
   for (const socket of signaling.wss.clients) socket.terminate();
   signaling.wss.close(); signaling.server.close(); ui.close(); app.exit(errors.length ? 1 : 0);
 }).catch(error => { console.error(error.stack); clearTimeout(deadline); app.exit(1); });
+
+async function testPrompterScroll(desktop, phone, evaluate) {
+  await evaluate(desktop, `{
+    const fetchFixture=window.fetch;
+    window.qaStreams=new Map();
+    window.fetch=async(url,options)=>{
+      const question=options?.body&&JSON.parse(options.body).messages.at(-1).content[0].text;
+      if(!question?.startsWith('提词滚动夹具'))return fetchFixture(url,options);
+      const encoder=new TextEncoder();
+      return new Response(new ReadableStream({
+        start(controller){
+          qaStreams.set(question,(text,done)=>{
+            if(text)controller.enqueue(encoder.encode('data: '+JSON.stringify({choices:[{delta:{content:text}}]})+'\\n\\n'));
+            if(done){controller.enqueue(encoder.encode('data: [DONE]\\n\\n'));controller.close();qaStreams.delete(question);}
+          });
+        },
+      }),{headers:{'Content-Type':'text/event-stream'}});
+    };
+    true;
+  }`);
+  const ask = async question => {
+    await evaluate(desktop, `document.getElementById('question-input').value=${JSON.stringify(question)};document.getElementById('composer').requestSubmit();`);
+    await wait(() => evaluate(desktop, `qaStreams.has(${JSON.stringify(question)})`), 'controlled streamed reply');
+  };
+  const chunk = (question, text, done = false) => evaluate(desktop, `qaStreams.get(${JSON.stringify(question)})(${JSON.stringify(text)},${done})`);
+  const reading = () => evaluate(phone, `(()=>{
+    const list=document.getElementById('message-list'), button=document.getElementById('follow-reading');
+    const latest=Array.from(list.querySelectorAll('.prompter-entry')).at(-1), answer=latest?.children[1];
+    const rect=list.getBoundingClientRect();
+    return {top:list.scrollTop, height:list.clientHeight, remaining:list.scrollHeight-list.clientHeight-list.scrollTop,
+      answerTop:answer?.getBoundingClientRect().top-rect.top, text:answer?.textContent, status:answer?.dataset.status,
+      question:latest?.children[0].textContent, unread:button.textContent==='有新消息'&&button.classList.contains('prompter-unread'),
+      title:button.textContent, disabled:button.disabled};
+  })()`);
+  function checkStart(value) {
+    if (value.answerTop < -2 || value.answerTop > 24 || value.remaining < 150) {
+      throw new Error('The reply opening is outside the reader viewport: ' + JSON.stringify({ top: value.top, answerTop: value.answerTop, remaining: value.remaining }));
+    }
+  }
+  const first = '提词滚动夹具一', second = '提词滚动夹具二';
+  const lines = '这是一行供提词器持续显示的合成内容。'.repeat(4) + '\n';
+  await ask(first);
+  await chunk(first, '第一段从这里开始朗读。\n');
+  await wait(async () => (await reading()).text?.startsWith('第一段从这里开始朗读'), 'first answer text displayed');
+  const opening = await reading();
+  if (opening.answerTop < -2 || opening.answerTop >= opening.height) throw new Error('Initial short partial is outside the reader viewport');
+  await chunk(first, '流式追加段落。\n' + lines.repeat(44));
+  await wait(async () => (await reading()).text.includes('流式追加段落'), 'existing reply receives a streamed continuation');
+  const afterAppend = await reading();
+  if (Math.abs(afterAppend.top - opening.top) > 2 || Math.abs(afterAppend.answerTop - opening.answerTop) > 2 || afterAppend.remaining < 150) {
+    throw new Error('Streaming displaced the answer opening');
+  }
+
+  // Move the scroll viewport to older messages while the existing reply is still live.
+  await evaluate(phone, `document.getElementById('message-list').scrollTop=0`);
+  await wait(async () => (await reading()).top === 0, 'reader moved to previous messages');
+  await chunk(first, '离开后收到的续写。');
+  await wait(async () => { const value = await reading(); return value.unread && value.text.includes('离开后收到的续写'); }, 'new message alert for streamed continuation');
+  if ((await reading()).top !== 0) throw new Error('Streaming pulled the reader away from older messages');
+  await evaluate(phone, `document.getElementById('follow-reading').click()`);
+  checkStart(await reading());
+  if ((await reading()).title !== '最新回复') throw new Error('Opening the reply did not clear the alert');
+  await chunk(first, '', true);
+  await wait(async () => (await reading()).status === 'complete', 'first reply finalizes');
+  checkStart(await reading());
+
+  await evaluate(phone, `document.getElementById('message-list').scrollTop=0`);
+  await ask(second);
+  await wait(async () => { const value = await reading(); return value.question === second && value.unread; }, 'new question alerts before it has an answer');
+  if ((await reading()).top !== 0) throw new Error('New question pulled the reader out of the history');
+  await chunk(second, '最新答复从这里开始。\n' + lines.repeat(24));
+  await wait(async () => (await reading()).text?.startsWith('最新答复从这里开始'), 'second answer arrives while reading history');
+  if ((await reading()).top !== 0 || !(await reading()).unread) throw new Error('Arriving reply changed the reader position or cleared its alert');
+  await evaluate(phone, `document.getElementById('follow-reading').click()`);
+  const secondOpening = await reading();
+  checkStart(secondOpening);
+  if (secondOpening.unread) throw new Error('The new answer alert remained after opening the reply');
+  await chunk(second, '最新答复的结尾。', true);
+  await wait(async () => (await reading()).status === 'complete', 'second reply finalizes');
+  if (Math.abs((await reading()).top - secondOpening.top) > 2) throw new Error('Completing the latest reply moved the reader');
+  await evaluate(desktop, `document.getElementById('clear-chat').click()`);
+  await wait(async () => {
+    const value = await reading();
+    return value.disabled && !value.unread && value.top === 0 && !value.question;
+  }, 'clearing the session resets the reader and its alert');
+  return { streamKeepsAnswerOpening: true, historyAlertsOnQuestionAndContinuation: true, newMessageOpensAnswerStart: true };
+}

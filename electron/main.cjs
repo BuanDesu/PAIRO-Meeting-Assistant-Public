@@ -4,7 +4,7 @@ const fs = require('node:fs/promises');
 const fsSync = require('node:fs');
 const { pathToFileURL } = require('node:url');
 const { createServer } = require('node:http');
-const { app, BrowserWindow, desktopCapturer, session, dialog, globalShortcut, ipcMain, shell, Tray, Menu, nativeImage } = require('electron');
+const { app, BrowserWindow, desktopCapturer, session, dialog, globalShortcut, ipcMain, shell, Tray, Menu, nativeImage, utilityProcess } = require('electron');
 const { isTrustedUiUrl, mediaPermissionKind } = require('./security.cjs');
 const { createPreferencesStore } = require('./preferences.cjs');
 const { lanAddresses } = require('./network.cjs');
@@ -36,6 +36,7 @@ let registeredShortcuts = [];
 let preferencesStore;
 let shortcutManager, offlineSpeech, tray, quitting = false, meetingActive = false;
 let shortcutWrites = Promise.resolve();
+let shortcutMigration = '';
 let textAutomation, typingSettings = { ...DEFAULT_TYPING }, typingSettingsWrites = Promise.resolve();
 const uiOrigin = () => uiPort ? 'http://127.0.0.1:' + uiPort : '';
 function trustedContents(contents, details = {}) {
@@ -234,7 +235,7 @@ async function createWindow() {
     try { updateGlobalShortcuts(); }
     catch (error) { mainWindow?.webContents.send('desktop-shortcut-error', error.message); }
   });
-  mainWindow.webContents.on('render-process-gone', () => { knowledge?.cancel(); modelService.dispose(); meetingActive = false; shortcutManager.clear(); offlineSpeech.cancel(); textAutomation?.cancel(); textAutomation?.setBindings({ enabled: false }); });
+  mainWindow.webContents.on('render-process-gone', () => { knowledge?.cancel(); modelService.dispose(); meetingActive = false; shortcutManager.clear(); offlineSpeech.abandon(); textAutomation?.cancel(); textAutomation?.setBindings({ enabled: false }); });
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event, url) => {
     if (!isTrustedUiUrl(url, uiOrigin())) event.preventDefault();
@@ -285,7 +286,10 @@ ipcMain.handle('desktop:open-releases', event => {
   return shell.openExternal('https://github.com/BuanDesu/PAIRO-Meeting-Assistant-Public/releases/latest');
 });
 ipcMain.handle('desktop:hide-to-tray', event => { requireTrustedIpc(event); mainWindow.hide(); });
-ipcMain.handle('desktop:shortcuts-read', event => { requireTrustedIpc(event); return shortcutManager.snapshot(); });
+ipcMain.handle('desktop:shortcuts-read', event => {
+  requireTrustedIpc(event);
+  return { ...shortcutManager.snapshot(), warning: shortcutMigration };
+});
 function requireTextSession(event) {
   requireTrustedIpc(event);
   if (!meetingActive || !shortcutManager.snapshot().enabled) throw new Error('请先连接手机并启用快捷键');
@@ -329,16 +333,22 @@ ipcMain.handle('desktop:shortcuts-write', (event, value) => {
       await fs.mkdir(path.dirname(file), { recursive: true });
       await fs.writeFile(file + '.tmp', JSON.stringify({ bindings: result.bindings, enabled: result.enabled }), { mode: 0o600 });
       await fs.rename(file + '.tmp', file);
+      shortcutMigration = '';
     }
-    return result;
+    return { ...result, warning: shortcutMigration };
   });
   shortcutWrites = update; return update;
 });
 ipcMain.handle('desktop:speech-status', event => { requireTrustedIpc(event); return offlineSpeech.status(); });
 ipcMain.handle('desktop:speech-settings-write', (event, value) => { requireTrustedIpc(event); return offlineSpeech.configure(value); });
 ipcMain.handle('desktop:speech-install', event => { requireTrustedIpc(event); return offlineSpeech.install(); });
-ipcMain.handle('desktop:speech-transcribe', (event, pcm, source) => { requireTrustedIpc(event); return offlineSpeech.transcribe(pcm, source); });
-ipcMain.handle('desktop:speech-cancel', event => { requireTrustedIpc(event); offlineSpeech.cancel(); });
+ipcMain.handle('desktop:speech-delete', (event, profile) => { requireTrustedIpc(event); return offlineSpeech.deleteModel(profile); });
+ipcMain.handle('desktop:speech-clean-legacy', event => { requireTrustedIpc(event); return offlineSpeech.cleanLegacy(); });
+ipcMain.handle('desktop:speech-start', (event, key, sources) => { requireTrustedIpc(event); return offlineSpeech.start(key, sources); });
+ipcMain.handle('desktop:speech-frames', (event, key, frames) => { requireTrustedIpc(event); return offlineSpeech.frames(key, frames); });
+ipcMain.handle('desktop:speech-commit', (event, key) => { requireTrustedIpc(event); return offlineSpeech.commit(key); });
+ipcMain.handle('desktop:speech-drain', (event, key) => { requireTrustedIpc(event); return offlineSpeech.drain(key); });
+ipcMain.handle('desktop:speech-cancel', (event, key) => { requireTrustedIpc(event); if (typeof key === 'string') offlineSpeech.cancel(key); });
 
 app.whenReady().then(async () => {
   if (!hasSingleInstanceLock) return;
@@ -364,15 +374,28 @@ app.whenReady().then(async () => {
     } });
     // Start without foreground interaction; an unsupported OS does not prevent other app features.
     void textAutomation.initialize().catch(() => {});
-    const { DEFAULT_SHORTCUTS, validateShortcuts } = await import(pathToFileURL(path.join(app.getAppPath(), 'src', 'shortcuts.js')).href);
+    const { DEFAULT_SHORTCUTS, validateShortcuts, migratedShortcutWarning } = await import(pathToFileURL(path.join(app.getAppPath(), 'src', 'shortcuts.js')).href);
     shortcutManager = createShortcutManager({ globalShortcut, defaults: DEFAULT_SHORTCUTS, validate: validateShortcuts,
       dispatch: action => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('desktop-shortcut', action); } });
-    try { const saved = JSON.parse(await fs.readFile(path.join(app.getPath('userData'), 'shortcuts.json'), 'utf8')); shortcutManager.update({ ...saved, active: false }); }
+    try {
+      const saved = JSON.parse(await fs.readFile(path.join(app.getPath('userData'), 'shortcuts.json'), 'utf8'));
+      const result = shortcutManager.update({ ...saved, active: false });
+      shortcutMigration = migratedShortcutWarning(saved.bindings, result.bindings);
+    }
     catch { /* Missing or invalid settings use disabled defaults. */ }
     // Node fetch exposes manual redirect responses so the offline installer
     // can check each destination before following it. Electron net.fetch can
     // cancel manual redirects from the model hosts before returning headers.
-    offlineSpeech = createOfflineSpeech(app.getPath('userData')); await offlineSpeech.initialize();
+    const speechEvent = (channel, value) => {
+      if (mainWindow && !mainWindow.isDestroyed() && trustedContents(mainWindow.webContents)) mainWindow.webContents.send(channel, value);
+    };
+    offlineSpeech = createOfflineSpeech(app.getPath('userData'), {
+      spawnWorker: () => utilityProcess.fork(path.join(__dirname, 'speech-worker.cjs'), [], { stdio: 'ignore', serviceName: 'PAIRO offline speech' }),
+      getHotwords: () => knowledge.getHotwordTerms(),
+      onEvent: value => speechEvent('desktop-speech-event', value),
+      onProgress: value => speechEvent('desktop-speech-progress', value),
+    });
+    await offlineSpeech.initialize();
     configureMediaPermissions();
     configureDisplayCapture();
     await startServices();
@@ -392,7 +415,7 @@ app.on('before-quit', () => {
   knowledge?.cancel();
   modelService.dispose();
   quitting = true;
-  offlineSpeech?.cancel();
+  offlineSpeech?.dispose();
   textAutomation?.dispose();
   tray?.destroy(); tray = null;
   globalShortcut.unregisterAll();

@@ -3,6 +3,12 @@ const invoke = async (channel, ...args) => {
   try { return await ipcRenderer.invoke(channel, ...args); }
   catch (error) { throw new Error(String(error.message || '操作未完成').replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')); }
 };
+function subscribe(channel, callback) {
+  if (typeof callback !== 'function') return () => {};
+  const listener = (_event, value) => callback(value);
+  ipcRenderer.on(channel, listener);
+  return () => ipcRenderer.removeListener(channel, listener);
+}
 
 contextBridge.exposeInMainWorld('desktopBridge', Object.freeze({
   knowledgeList: () => invoke('desktop:knowledge-list'),
@@ -45,8 +51,15 @@ contextBridge.exposeInMainWorld('desktopBridge', Object.freeze({
   speechStatus: () => ipcRenderer.invoke('desktop:speech-status'),
   configureSpeech: value => invoke('desktop:speech-settings-write', value),
   installSpeech: () => invoke('desktop:speech-install'),
-  transcribeAudio: (pcm, source) => invoke('desktop:speech-transcribe', pcm, source),
-  cancelTranscription: () => ipcRenderer.invoke('desktop:speech-cancel'),
+  deleteSpeechModel: profile => invoke('desktop:speech-delete', profile),
+  cleanSpeechLegacy: () => invoke('desktop:speech-clean-legacy'),
+  startSpeech: (key, sources) => invoke('desktop:speech-start', key, sources),
+  pushSpeechFrames: (key, frames) => invoke('desktop:speech-frames', key, frames),
+  commitSpeech: key => invoke('desktop:speech-commit', key),
+  drainSpeech: key => invoke('desktop:speech-drain', key),
+  cancelSpeech: key => invoke('desktop:speech-cancel', key),
+  onSpeechEvent: callback => subscribe('desktop-speech-event', callback),
+  onSpeechProgress: callback => subscribe('desktop-speech-progress', callback),
   onShortcutError: callback => {
     if (typeof callback !== 'function') return () => {};
     const listener = (_event, message) => callback(message);

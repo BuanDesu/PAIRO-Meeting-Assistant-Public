@@ -1,226 +1,369 @@
 const fs = require('node:fs/promises');
-const { createReadStream } = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { spawn } = require('node:child_process');
-const { createHash } = require('node:crypto');
-const { ENGINE, VAD, MODELS, DEFAULT_SPEECH, validateSpeech } = require('./speech-assets.cjs');
-const { vadSpans, trimVoice, decodeResult, empty } = require('./speech-decision.cjs');
-const { createLanguageHints } = require('./speech-language.cjs');
+const { ENGINE, VAD, MODELS, RELEASE, DEFAULT_SPEECH, migrateSpeech, validateSpeech, downloadSize } = require('./speech-assets.cjs');
+const { downloadPinned, extractArchive, fileDigest } = require('./speech-download.cjs');
 
-function pcmWave(value) {
-  if (!(value instanceof ArrayBuffer) || value.byteLength < 3200 || value.byteLength > 16000 * 2 * 13 || value.byteLength % 2) throw new Error('音频片段格式不正确');
-  const pcm = Buffer.from(value), output = Buffer.alloc(44 + pcm.length);
-  output.write('RIFF'); output.writeUInt32LE(36 + pcm.length, 4); output.write('WAVEfmt ', 8);
-  output.writeUInt32LE(16, 16); output.writeUInt16LE(1, 20); output.writeUInt16LE(1, 22);
-  output.writeUInt32LE(16000, 24); output.writeUInt32LE(32000, 28); output.writeUInt16LE(2, 32); output.writeUInt16LE(16, 34);
-  output.write('data', 36); output.writeUInt32LE(pcm.length, 40); pcm.copy(output, 44); return output;
-}
-async function downloadPinned(asset, file, fetchImpl = fetch) {
-  let url = asset.url;
-  const signal = AbortSignal.timeout(600000);
-  for (let redirect = 0; redirect < 8; redirect++) {
-    const parsed = new URL(url);
-    const allowed = ['github.com', 'huggingface.co'].includes(parsed.hostname) || ['.githubusercontent.com', '.hf.co', '.huggingface.co'].some(suffix => parsed.hostname.endsWith(suffix));
-    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || !allowed) throw new Error('离线组件下载地址不受支持');
-    const response = await fetchImpl(url, { redirect: 'manual', cache: 'no-store', signal });
-    if ([301, 302, 303, 307, 308].includes(response.status)) {
-      url = new URL(response.headers.get('location'), url).href; await response.body?.cancel(); continue;
+const SOURCES = ['system', 'microphone'];
+const ENGINE_DIRECTORY = 'sherpa-onnx-' + RELEASE;
+const MAX_BATCH = 8;
+const sessionId = value => typeof value === 'string' && /^[a-f0-9-]{36}$/iu.test(value);
+const legacy = /^(?:engine-1\.8\.3|sherpa-onnx-2\.0\.3|work|ggml-(?:tiny|base|small)(?:\.en)?(?:-q[a-z0-9_]+)?\.bin|ggml-silero-v[0-9.]+\.bin)$/iu;
+const workerFailure = '离线语音进程已退出，可重新开启语音';
+
+async function ordinaryFile(directory, file) {
+  try {
+    let location = directory;
+    if (!(await fs.lstat(location)).isDirectory()) return null;
+    const components = file.split('/');
+    for (const part of components.slice(0, -1)) {
+      location = path.join(location, part);
+      if (!(await fs.lstat(location)).isDirectory()) return null;
     }
-    if (!response.ok || !response.body) throw new Error('离线组件下载失败，请检查网络后重试');
-    const hash = createHash('sha256'), handle = await fs.open(file, 'wx', 0o600);
-    let size = 0;
-    try {
-      for await (const part of response.body) {
-        size += part.length;
-        if (size > asset.size) throw new Error('离线组件大小校验失败');
-        hash.update(part); await handle.writeFile(part);
-      }
-      if (size !== asset.size || hash.digest('hex') !== asset.sha256) throw new Error('离线组件 SHA-256 校验失败');
-    } finally { await handle.close(); }
-    return;
+    const stat = await fs.lstat(path.join(location, components.at(-1)));
+    return stat.isFile() ? stat : null;
+  } catch (error) {
+    if (['ENOENT', 'ENOTDIR'].includes(error.code)) return null;
+    throw error;
   }
-  throw new Error('离线组件下载跳转次数过多');
+}
+async function diskBytes(file) {
+  const stat = await fs.lstat(file).catch(error => error.code === 'ENOENT' ? null : Promise.reject(error));
+  if (!stat) return 0;
+  if (!stat.isDirectory()) return stat.isFile() ? stat.size : 0;
+  let bytes = 0;
+  for (const name of await fs.readdir(file).catch(error => error.code === 'ENOENT' ? [] : Promise.reject(error))) {
+    bytes += await diskBytes(path.join(file, name));
+  }
+  return bytes;
 }
 
-function runHidden(executable, args, { signal, timeoutMs = 90000, captureStdout = false } = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(executable, args, { windowsHide: true, stdio: ['ignore', captureStdout ? 'pipe' : 'ignore', 'ignore'], shell: false });
-    let expired = false, size = 0;
-    const stdout = [];
-    const stop = () => child.kill(), timer = setTimeout(() => { expired = true; stop(); }, timeoutMs);
-    child.stdout?.on('data', chunk => { size += chunk.length; if (size > 16384) stop(); else stdout.push(chunk); });
-    signal?.addEventListener('abort', stop, { once: true });
-    if (signal?.aborted) stop();
-    const finish = error => { clearTimeout(timer); signal?.removeEventListener('abort', stop); error ? reject(error) : resolve(Buffer.concat(stdout).toString('utf8')); };
-    child.once('error', () => finish(new Error('无法启动离线语音引擎，请重新下载组件')));
-    child.once('close', code => finish(signal?.aborted ? new Error('离线转写已取消') : expired ? new Error('本机转写超时，已停止本段音频') : code === 0 ? null : new Error('离线语音引擎未能完成转写，请检查组件和电脑资源')));
-  });
-}
-
-function createOfflineSpeech(directory, { platform = process.platform, arch = process.arch, fetchImpl = fetch, run = runHidden,
-  threads = Math.max(1, Math.min(4, os.availableParallelism() - 1)), verifyAsset } = {}) {
+function createOfflineSpeech(directory, { spawnWorker, platform = process.platform, arch = process.arch, fetchImpl = fetch,
+  onEvent = () => {}, onProgress = () => {}, getHotwords = async () => [], threads = Math.max(1, Math.min(4, os.availableParallelism() - 1)) } = {}) {
   const root = path.resolve(directory, 'offline-speech');
-  const engine = path.join(root, 'engine-1.8.3'), work = path.join(root, 'work'), preference = path.join(root, 'settings.json');
-  const assetPath = spec => path.join(root, spec.file);
+  const target = name => path.join(root, name);
+  const preference = target('settings.json');
   const supported = platform === 'win32' && arch === 'x64';
   const checksums = new Map();
-  const languageHints = createLanguageHints();
-  let installing = null, active = null, generation = 0, settings = DEFAULT_SPEECH, writing = Promise.resolve();
-  async function removeOwned(target) {
-    const resolved = path.resolve(target), relative = path.relative(root, resolved);
+  let settings = DEFAULT_SPEECH, writing = Promise.resolve(), installing, worker, active, generation = 0;
+  let retiring = Promise.resolve(), retiredChild, providerStatus = null, failure = '', disposed = false;
+  const partsPath = name => target('parts-' + name);
+
+  async function removeOwned(location) {
+    const relative = path.relative(root, location);
     if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('清理路径越界');
-    await fs.rm(resolved, { recursive: true, force: true });
+    for (const name of checksums.keys()) if (name.startsWith(location + path.sep)) checksums.delete(name);
+    await fs.rm(location, { recursive: true, force: true });
   }
-  async function executable(name, directory = engine) {
-    for (const candidate of [path.join(directory, 'Release', name), path.join(directory, name)]) {
-      if (await fs.stat(candidate).then(s => s.isFile()).catch(() => false)) return candidate;
-    }
-    return null;
+  async function verified(directory, spec) {
+    const stat = await ordinaryFile(directory, spec.file);
+    if (!stat || stat.size !== spec.size) return false;
+    const file = path.join(directory, spec.file);
+    const key = [stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino, spec.sha256].join(':');
+    if (checksums.get(file)?.key !== key) checksums.set(file, { key, ok: await fileDigest(file) === spec.sha256 });
+    return checksums.get(file).ok;
   }
-  async function enginePaths(directory = engine) {
-    const [cli, vad] = await Promise.all([executable('whisper-cli.exe', directory), executable('whisper-vad-speech-segments.exe', directory)]);
-    return cli && vad ? { cli, vad } : null;
+  async function ready(name, spec) {
+    return (await Promise.all(spec.files.map(file => verified(target(name), file)))).every(Boolean);
   }
-  async function verified(spec) {
-    const file = assetPath(spec);
-    if (verifyAsset) return verifyAsset(file, spec);
-    try {
-      const stat = await fs.stat(file);
-      if (!stat.isFile() || stat.size !== spec.size) return false;
-      const key = `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.ino}`;
-      if (checksums.get(file)?.key !== key) {
-        const hash = createHash('sha256');
-        for await (const bytes of createReadStream(file)) hash.update(bytes);
-        checksums.set(file, { key, matches: hash.digest('hex') === spec.sha256 });
-      }
-      return checksums.get(file).matches;
-    } catch { return false; }
+  async function legacyEntries() {
+    return (await fs.readdir(root)).filter(name => legacy.test(name));
   }
   async function status() {
-    const selection = settings, spec = MODELS[selection.profile];
-    if (!supported) return { ready: false, supported, settings: selection, downloadBytes: 0 };
-    const [paths, model, vad] = await Promise.all([enginePaths(), verified(spec), verified(VAD)]);
-    const downloadBytes = (paths ? 0 : ENGINE.size) + (model ? 0 : spec.size) + (vad ? 0 : VAD.size);
-    return { ready: !downloadBytes, supported, settings: selection, downloadBytes };
+    const selection = settings;
+    const [engineReady, vadReady, old, profiles] = await Promise.all([
+      supported && ready(ENGINE_DIRECTORY, ENGINE), supported && ready('vad', VAD), legacyEntries(),
+      Promise.all(Object.entries(MODELS).map(async ([profile, spec]) => {
+        const { name, description, kind, mode, ram, hardware, speed, license, licenseUrl } = spec;
+        return { profile, name, description, kind, mode, ram, hardware, speed, license, licenseUrl,
+          ready: Boolean(supported && await ready(profile, spec)),
+          diskBytes: await diskBytes(target(profile)) + await diskBytes(partsPath(profile)),
+          downloadBytes: downloadSize(spec, selection.mirror),
+          cnMirror: Boolean(spec.mirrorFiles || spec.archive?.urls.cn.length || spec.files.every(file => file.urls?.cn.length)),
+        };
+      })),
+    ]);
+    const selected = profiles.find(model => model.profile === selection.profile);
+    const downloadBytes = supported ? (engineReady ? 0 : downloadSize(ENGINE, selection.mirror)) +
+      (vadReady ? 0 : downloadSize(VAD, selection.mirror)) + (selected.ready ? 0 : selected.downloadBytes) : 0;
+    return { ready: supported && downloadBytes === 0, supported, settings: selection, profiles, downloadBytes,
+      legacyBytes: (await Promise.all(old.map(name => diskBytes(target(name))))).reduce((sum, value) => sum + value, 0),
+      legacyPresent: old.length > 0, providerStatus, failure };
+  }
+  function mutate(operation) {
+    if (disposed || active || installing) return Promise.reject(new Error('请先停止语音或等待组件下载完成'));
+    const update = writing.catch(() => {}).then(() => {
+      if (disposed) throw new Error('离线语音已关闭');
+      return operation();
+    });
+    writing = update;
+    return update;
   }
   function configure(value) {
     const next = validateSpeech(value);
-    const result = writing.catch(() => {}).then(async () => {
-      if (active?.controller.signal.aborted) await active.task.catch(() => {});
-      if (installing || active) throw new Error('请先停止语音转写或等待下载完成');
+    return mutate(async () => {
       await fs.writeFile(preference + '.tmp', JSON.stringify(next), { mode: 0o600 });
       await fs.rename(preference + '.tmp', preference);
-      if (settings.profile !== next.profile || settings.language !== next.language) languageHints.clear();
+      if (['profile', 'language', 'provider'].some(key => settings[key] !== next[key])) await stopWorker();
       settings = next;
       return status();
     });
-    writing = result;
-    return result;
   }
-  async function install() {
-    if (installing) return installing;
-    installing = (async () => {
-      if (!supported) throw new Error('当前离线组件支持 Windows x64');
-      if (active) throw new Error('请先停止语音转写');
-      await writing.catch(() => {});
-      const model = MODELS[settings.profile];
-      if ((await status()).ready) return { ready: true };
-      await fs.mkdir(root, { recursive: true });
-      const staging = await fs.mkdtemp(path.join(root, 'download-'));
-      try {
-        if (!(await enginePaths())) {
-          const zip = path.join(staging, 'engine.zip'), extract = path.join(staging, 'engine');
-          await downloadPinned(ENGINE, zip, fetchImpl);
-          // Only the fixed, hash-verified archive reaches extraction.
-          const quote = value => "'" + value.replace(/'/g, "''") + "'";
-          await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', "$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath " + quote(zip) + ' -DestinationPath ' + quote(extract)]);
-          if (!(await enginePaths(extract))) throw new Error('组件解压后未找到识别程序，请重新下载');
-          // Retain an existing engine if a repair is needed; replace only after verification.
-          const backup = path.join(root, `engine-backup-${path.basename(staging).slice('download-'.length)}`);
-          let backedUp = true;
-          try { await fs.rename(engine, backup); } catch (error) { if (error.code !== 'ENOENT') throw error; backedUp = false; }
-          try { await fs.rename(extract, engine); }
-          catch (error) { if (backedUp) await fs.rename(backup, engine); throw error; }
-        }
-        for (const spec of [VAD, model]) if (!(await verified(spec))) {
-          const staged = path.join(staging, spec.file);
-          await downloadPinned(spec, staged, fetchImpl);
-          await fs.rename(staged, assetPath(spec));
-        }
-        if (!(await status()).ready) throw new Error('组件解压后未找到识别程序，请重新下载');
-        return { ready: true };
-      } catch (error) {
-        if (/[\u4e00-\u9fff]/.test(error.message || '')) throw error;
-        throw new Error('离线组件下载或安装未完成，请检查网络和目录权限后重试', { cause: error });
-      } finally { await removeOwned(staging); }
-    })().finally(() => { installing = null; });
-    return installing;
-  }
-  function cancel() { generation++; languageHints.clear(); active?.controller.abort(); }
-  async function recognize(value, current, selection, source, signal) {
-    const wav = pcmWave(value), model = MODELS[selection.profile];
-    if (!supported || !(await verified(model)) || !(await verified(VAD))) throw new Error('请先下载所选的离线语音组件');
-    const paths = await enginePaths();
-    if (!paths) throw new Error('请先下载所选的离线语音组件');
-    if (signal.aborted) return empty('cancelled');
-    const temporary = await fs.mkdtemp(path.join(work, 'chunk-'));
+  async function installComponent(name, spec, mirror, signal) {
+    if (await ready(name, spec)) return;
+    const downloads = partsPath(name), staging = await fs.mkdtemp(target('staging-'));
     try {
-      const input = path.join(temporary, 'input.wav'), voice = path.join(temporary, 'voice.wav'), output = path.join(temporary, 'result');
-      await fs.writeFile(input, wav, { mode: 0o600 });
+      await fs.mkdir(downloads, { recursive: true });
+      if (!(await fs.lstat(downloads)).isDirectory()) throw new Error('离线组件临时目录无效');
+      const content = path.join(staging, 'content');
+      await fs.mkdir(content);
+      const copy = async (base, file) => {
+        if (!await verified(base, file)) throw new Error('离线组件内容校验失败');
+        const to = path.join(content, file.file);
+        await fs.mkdir(path.dirname(to), { recursive: true });
+        await fs.copyFile(path.join(base, file.file), to);
+      };
+      async function collect(files) {
+        const total = files.reduce((sum, file) => sum + file.size, 0);
+        let completed = 0;
+        for (const file of files) {
+          const location = path.join(downloads, file.file);
+          const onBytes = (received, _size, host) => onProgress({ phase: 'download', component: name,
+            received: completed + received, total, host });
+          if (!await verified(downloads, file)) {
+            await fs.mkdir(path.dirname(location), { recursive: true });
+            if (!(await fs.lstat(path.dirname(location))).isDirectory()) throw new Error('离线组件临时目录无效');
+            await downloadPinned(file, location, { mirror, signal, fetchImpl, onProgress: onBytes });
+          }
+          completed += file.size;
+        }
+        onProgress({ phase: 'verify', component: name, received: completed, total });
+      }
+      // When a CDN serves the same pinned files individually, its layout can
+      // differ from the GitHub release archive while the installed bytes agree.
+      const unpack = async () => {
+        await collect([spec.archive]);
+        const extract = path.join(staging, 'extract');
+        await extractArchive(path.join(downloads, spec.archive.file), extract, { signal });
+        for (const file of spec.files) await copy(path.join(extract, spec.prefix), file);
+      };
+      const collectFlat = async () => {
+        await collect(spec.mirrorFiles || spec.files);
+        for (const file of spec.files) await copy(downloads, file);
+      };
+      if (!spec.archive) await collectFlat();
+      else if (!spec.mirrorFiles || mirror === 'global') await unpack();
+      else {
+        const [first, fallback] = mirror === 'cn' ? [collectFlat, unpack] : [unpack, collectFlat];
+        try { await first(); }
+        catch (error) { if (signal.aborted) throw error; await fallback(); }
+      }
       signal.throwIfAborted();
-      // v1.8.3's helper misparses the silence option; the worklet handles
-      // utterance boundaries and the trim below keeps all intra-sentence gaps.
-      const positions = await run(paths.vad, ['-f', input, '-vm', assetPath(VAD), '-t', '1', '-np', '--vad-threshold', '0.50',
-        '--vad-min-speech-duration-ms', '100', '--vad-speech-pad-ms', '160'], { signal, timeoutMs: 10000, captureStdout: true });
-      if (current !== generation) return empty('cancelled');
-      const spans = vadSpans(positions, (wav.length - 44) / 2);
-      if (!spans.length) return empty('silence');
-      const pcm = trimVoice(wav, spans);
-      if (pcm.length < 3200) return empty('uncertain');
-      await fs.writeFile(voice, pcmWave(pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength)), { mode: 0o600 });
-      signal.throwIfAborted();
-      const seconds = (spans.at(-1)[1] - spans[0][0]) / 16000;
-      const language = languageHints.select(source, selection.language, seconds);
-      await run(paths.cli, ['-m', assetPath(model), '-f', voice, '-l', language, '-t', String(threads), '-ng', '-np', '-nt', '-ojf', '-of', output], { signal });
-      if (current !== generation) return empty('cancelled');
-      const result = output + '.json';
-      if ((await fs.stat(result)).size > 2 * 1024 * 1024) return empty('uncertain');
-      const json = JSON.parse(await fs.readFile(result, 'utf8'));
-      const decoded = decodeResult(json);
-      if (current !== generation) return empty('cancelled');
-      languageHints.observe(source, json, decoded, seconds);
-      return decoded;
-    } finally { await removeOwned(temporary); }
+      const backup = path.join(staging, 'previous');
+      const previous = await fs.rename(target(name), backup).then(() => true, error => {
+        if (error.code === 'ENOENT') return false;
+        throw error;
+      });
+      try { await fs.rename(content, target(name)); }
+      catch (error) {
+        if (previous) await fs.rename(backup, target(name));
+        throw error;
+      }
+      await removeOwned(downloads);
+    } finally { await removeOwned(staging); }
+  }
+  function install() {
+    if (installing) return installing.promise;
+    const controller = new AbortController(), previousWrite = writing;
+    const promise = (async () => {
+      await previousWrite.catch(() => {});
+      if (!supported) throw new Error('离线语音组件支持 Windows x64');
+      if (disposed || active) throw new Error('请先停止语音');
+      const { profile, mirror } = settings;
+      try {
+        if (!await ready(ENGINE_DIRECTORY, ENGINE) || !await ready('vad', VAD)) await stopWorker();
+        for (const [name, spec] of [[ENGINE_DIRECTORY, ENGINE], ['vad', VAD], [profile, MODELS[profile]]]) {
+          await installComponent(name, spec, mirror, controller.signal);
+        }
+        failure = '';
+        return status();
+      } finally { onProgress({ phase: 'idle' }); }
+    })().finally(() => { installing = null; });
+    installing = { promise, controller };
+    return promise;
+  }
+  function deleteModel(profile) {
+    if (typeof profile !== 'string' || !Object.hasOwn(MODELS, profile)) throw new Error('离线语音模型无效');
+    return mutate(async () => {
+      if (settings.profile === profile) await stopWorker();
+      await removeOwned(target(profile));
+      await removeOwned(partsPath(profile));
+      return status();
+    });
+  }
+  function cleanLegacy() {
+    return mutate(async () => {
+      for (const name of await legacyEntries()) await removeOwned(target(name));
+      return status();
+    });
+  }
+
+  function send(instance, type, value = {}) {
+    const id = ++instance.sequence;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        void stopWorker();
+        reject(new Error('离线语音进程响应超时，请重新开启语音'));
+      }, type === 'init' ? 90000 : 30000);
+      const finish = (error, result) => {
+        clearTimeout(timer); instance.requests.delete(id);
+        if (error) reject(error);
+        else resolve(result);
+      };
+      instance.requests.set(id, finish);
+      try { instance.child.postMessage({ ...value, type, id }); }
+      catch { finish(new Error(workerFailure)); }
+    });
+  }
+  function stopWorker(immediately = false) {
+    const instance = worker;
+    worker = null; providerStatus = null;
+    if (instance) {
+      for (const finish of instance.requests.values()) finish(new Error(workerFailure));
+      retiredChild = instance.child;
+      const timer = setTimeout(() => instance.child.kill(), 4000);
+      instance.exited.then(() => {
+        clearTimeout(timer);
+        if (retiredChild === instance.child) retiredChild = null;
+      });
+      if (!immediately) {
+        try { instance.child.postMessage({ type: 'shutdown' }); }
+        catch { instance.child.kill(); }
+      }
+      retiring = instance.exited;
+    }
+    if (immediately) retiredChild?.kill();
+    return retiring;
+  }
+  function startWorker(selection, requestedProvider) {
+    const child = spawnWorker();
+    const requests = new Map();
+    let onExit;
+    const exited = new Promise(resolve => { onExit = resolve; });
+    const instance = worker = { child, requests, exited, sequence: 0 };
+    child.on('message', message => {
+      if (worker !== instance) return;
+      if (message.id) {
+        requests.get(message.id)?.(message.error && new Error(message.error), message.result);
+      } else if (active?.generation === message.generation) {
+        onEvent({ ...message, session: active.key });
+        if (message.type === 'drained') active = null;
+      }
+    });
+    child.once('exit', () => {
+      onExit();
+      for (const finish of requests.values()) finish(new Error(workerFailure));
+      if (worker !== instance) return;
+      worker = null; providerStatus = null; failure = workerFailure;
+      if (active?.ready) {
+        onEvent({ type: 'error', session: active.key, message: workerFailure });
+        active = null;
+      }
+    });
+    child.on('error', () => {
+      if (worker !== instance) return;
+      failure = workerFailure;
+      if (active?.ready) {
+        onEvent({ type: 'error', session: active.key, message: workerFailure });
+        active = null;
+      }
+      void stopWorker(true);
+    });
+    const { profile, language } = selection;
+    instance.ready = send(instance, 'init', { options: { profile, language, provider: requestedProvider, threads,
+      enginePath: target(ENGINE_DIRECTORY), modelPath: target(profile), vadPath: path.join(target('vad'), VAD.files[0].file) } });
+    return instance;
+  }
+  function cancel(key) {
+    if (!active || key && active.key !== key) return;
+    const current = active;
+    active = null;
+    try { worker?.child.postMessage({ type: 'cancel', generation: current.generation }); }
+    catch { void stopWorker(); }
+  }
+  async function start(key, sources) {
+    if (!sessionId(key) || !Array.isArray(sources) || sources.length < 1 || sources.length > SOURCES.length ||
+        new Set(sources).size !== sources.length || !sources.every(source => SOURCES.includes(source))) throw new Error('音频会话格式不正确');
+    if (active || installing || disposed) throw new Error('请等待已有语音任务结束');
+    const current = active = { key, sources, generation: ++generation, ready: false, sending: false };
+    try {
+      await writing.catch(() => {});
+      await retiring;
+      if (active !== current) return false;
+      const selection = settings;
+      if (!supported || !(await ready(selection.profile, MODELS[selection.profile])) ||
+          !(await ready(ENGINE_DIRECTORY, ENGINE)) || !(await ready('vad', VAD))) throw new Error('请先下载所选的离线语音组件');
+      const hotwords = selection.useKnowledgeHotwords ? await getHotwords().catch(() => []) : [];
+      if (active !== current) return false;
+      let instance = worker || startWorker(selection, selection.provider), backend;
+      try { backend = await instance.ready; }
+      catch (error) {
+        if (active !== current) return false;
+        await stopWorker();
+        if (selection.provider !== 'directml') throw error;
+        if (active !== current) return false;
+        instance = startWorker(selection, 'cpu');
+        instance.ready = instance.ready.then(result => ({ ...result, fallback: 'DirectML 初始化时进程退出' }));
+        backend = await instance.ready;
+      }
+      if (active !== current) return false;
+      providerStatus = backend; failure = '';
+      if (!await send(instance, 'start', { generation: current.generation, sources, hotwords,
+        useKnowledgeHotwords: selection.useKnowledgeHotwords, customHotwords: selection.customHotwords }) || active !== current) return false;
+      current.ready = true;
+      return backend;
+    } catch (error) {
+      if (active !== current) return false;
+      cancel(key);
+      if (worker && !providerStatus) await stopWorker();
+      throw error;
+    }
+  }
+  async function frames(key, batch) {
+    const current = active;
+    if (!current || current.key !== key || !current.ready) return false;
+    if (current.sending) throw new Error('语音输入超过队列容量');
+    if (!Array.isArray(batch) || !batch.length || batch.length > MAX_BATCH || batch.some(frame =>
+      !frame || !current.sources.includes(frame.source) || !(frame.pcm instanceof ArrayBuffer) ||
+      frame.pcm.byteLength < 2 || frame.pcm.byteLength > 4096 || frame.pcm.byteLength % 2 ||
+      !Number.isSafeInteger(frame.startSample) || frame.startSample < 0 || !Number.isSafeInteger(frame.endSample) ||
+      frame.endSample - frame.startSample !== frame.pcm.byteLength / 2)) throw new Error('音频帧格式不正确');
+    current.sending = true;
+    try { return await send(worker, 'frames', { generation: current.generation, frames: batch }); }
+    finally { current.sending = false; }
+  }
+  function signalSession(key, type) {
+    return active?.ready && active.key === key ? send(worker, type, { generation: active.generation }) : false;
+  }
+  function abandon() {
+    cancel();
+    installing?.controller.abort();
+    void stopWorker(true);
   }
   return {
-    status, install, cancel, configure,
+    status, configure, install, deleteModel, cleanLegacy, start, frames, cancel,
+    commit: key => signalSession(key, 'commit'), drain: key => signalSession(key, 'drain'),
+    abandon,
+    dispose() { disposed = true; abandon(); },
     async initialize() {
-      languageHints.clear();
       await fs.mkdir(root, { recursive: true });
       for (const entry of await fs.readdir(root, { withFileTypes: true })) {
-        if (entry.isDirectory() && /^download-[a-zA-Z0-9-]+$/.test(entry.name)) await removeOwned(path.join(root, entry.name));
+        if (entry.isDirectory() && /^(?:staging-|download-)[a-zA-Z0-9-]+$/u.test(entry.name)) await removeOwned(target(entry.name));
       }
-      await removeOwned(work); await fs.mkdir(work);
-      try { settings = validateSpeech(JSON.parse(await fs.readFile(preference, 'utf8'))); } catch { /* Missing or invalid settings use defaults. */ }
-    },
-    async transcribe(value, source = 'microphone') {
-      if (!['system', 'microphone'].includes(source)) throw new Error('转写音源无效');
-      const current = generation;
-      await writing.catch(() => {});
-      if (active?.controller.signal.aborted) await active.task.catch(() => {});
-      if (current !== generation) return empty('cancelled');
-      if (active) throw new Error('离线转写正在处理上一段音频');
-      if (installing) throw new Error('请等待离线组件下载完成');
-      const controller = new AbortController();
-      const task = recognize(value, current, settings, source, controller.signal).catch(error => {
-        if (controller.signal.aborted) return empty('cancelled');
-        if (/[\u4e00-\u9fff]/.test(error.message || '') && !error.code) throw error;
-        throw new Error('离线语音引擎未能完成转写，请检查组件和电脑资源');
-      }).finally(() => { active = null; });
-      active = { controller, task };
-      return task;
+      try { settings = migrateSpeech(JSON.parse(await fs.readFile(preference, 'utf8'))); }
+      catch { /* Older or invalid settings fall back to the new default profile. */ }
     },
   };
 }
-module.exports = { createOfflineSpeech, pcmWave, downloadPinned };
+
+module.exports = { createOfflineSpeech };

@@ -28,56 +28,112 @@ export function mirroredAudio(first, second) {
   return false;
 }
 
-export class VoiceQueue {
-  constructor({ transcribe, onText, onStatus, onError, onFull, onDrained }) {
-    Object.assign(this, { transcribe, onText, onStatus, onError, onFull, onDrained });
-    this.waiting = []; this.active = false; this.closed = false; this.full = false;
-    this.previousSource = ''; this.recent = [];
+function closeTranscript(first, second) {
+  const length = Math.min(first.length, second.length);
+  const difference = Math.abs(first.length - second.length);
+  const maximum = length >= 40 ? 2 : 1;
+  if (length < 28 || difference > maximum) return false;
+  const replaceable = char => /\p{Script=Han}/u.test(char) && !'不没无未非别莫零一二两三四五六七八九十百千万亿'.includes(char);
+  if (difference) {
+    const [shorter, longer] = first.length < second.length ? [first, second] : [second, first];
+    let index = 0;
+    while (index < length && shorter[index] === longer[index]) index++;
+    const omitted = longer.slice(index, index + difference);
+    return [...omitted].every(replaceable) && shorter.slice(index) === longer.slice(index + difference);
   }
-  push(chunk) {
+  let changes = 0;
+  for (let i = 0; i < first.length; i++) {
+    if (first[i] === second[i]) continue;
+    if (++changes > maximum || !replaceable(first[i]) || !replaceable(second[i])) return false;
+  }
+  return changes > 0;
+}
+
+export class VoiceQueue {
+  constructor({ send, commit, drain, onText, onPreview, onStatus, onError, onFull, onDrained, maxFrames = 32 }) {
+    Object.assign(this, { send, commit, drain, onText, onPreview, onStatus, onError, onFull, onDrained, maxFrames });
+    this.pending = [];
+    this.recent = [];
+    this.inFlight = 0;
+    this.running = false;
+    this.closed = false;
+    this.full = false;
+  }
+  push(frame) {
     if (this.closed || this.full) return false;
-    if (this.waiting.length + Number(this.active) >= 3) {
-      this.full = true;
-      this.onFull();
+    if (this.pending.length + this.inFlight >= this.maxFrames) {
+      this.pause();
       return false;
     }
-    this.waiting.push(chunk);
-    void this.drain();
+    this.pending.push(frame);
+    void this.flush();
     return true;
   }
-  status(message) { this.onStatus(this.full ? `收听已暂停，正在处理积压：${message}` : message); }
-  async drain() {
-    if (this.active || this.closed) return;
-    this.active = true;
+  finishSentence() {
+    if (this.closed || this.full || this.pending.includes('commit')) return;
+    this.pending.push('commit');
+    void this.flush();
+  }
+  pause() {
+    if (this.closed || this.full) return;
+    this.full = true;
+    this.onFull();
+    this.onStatus('转写积压，已暂停收听，正在处理已接收的语音');
+    this.pending.push('drain');
+    void this.flush();
+  }
+  async flush() {
+    if (this.running || this.closed) return;
+    this.running = true;
     try {
-      while (!this.closed && this.waiting.length) {
-        // Keep FIFO within each track and rotate when both sources are ready.
-        let index = this.waiting.findIndex(chunk => chunk.source !== this.previousSource);
-        if (index < 0) index = 0;
-        const chunk = this.waiting.splice(index, 1)[0];
-        this.previousSource = chunk.source;
-        this.status(`${label(chunk.source)}正在本机转写…`);
-        const result = await this.transcribe(chunk.pcm, chunk.source);
-        if (this.closed) return;
-        if (result.text) {
-          const text = normalizedText(result.text);
-          const duplicate = this.recent.some(previous => previous.text === text && mirroredAudio(previous, chunk));
-          if (!duplicate) {
-            this.onText(result.text, { source: chunk.source, startSample: chunk.startSample, endSample: chunk.endSample });
-            this.recent = this.recent.filter(previous => previous.source !== chunk.source);
-            this.recent.push({ ...chunk, text });
-          }
-          this.status(duplicate ? '已合并同时收录的相同声音' : `${label(chunk.source)}转写已提交`);
-        } else if (result.reason !== 'cancelled') {
-          this.status(result.reason === 'silence' ? `${label(chunk.source)}未检测到人声` : `${label(chunk.source)}本段转写不够清楚，未自动提问`);
+      while (!this.closed && this.pending.length) {
+        const next = this.pending.shift();
+        if (next === 'commit') await this.commit();
+        else if (next === 'drain') await this.drain();
+        else {
+          const batch = [next];
+          while (batch.length < 8 && typeof this.pending[0] === 'object') batch.push(this.pending.shift());
+          this.inFlight = batch.length;
+          const accepted = await this.send(batch);
+          this.inFlight = 0;
+          if (accepted === false) this.pause();
         }
       }
     } catch (error) {
       if (!this.closed) { this.cancel(); this.onError(error); }
     } finally {
-      this.active = false;
-      if (this.full && !this.closed) { this.closed = true; this.recent = []; this.onDrained(); }
+      this.running = false;
+      this.inFlight = 0;
     }
   }
-  cancel() { this.closed = true; this.waiting = []; this.recent = []; }
+  receive(event) {
+    if (this.closed) return;
+    if (event.type === 'partial') this.onPreview(event);
+    else if (event.type === 'final') {
+      if (!event.text) {
+        this.status(label(event.source) + '本段转写不够清楚，未自动提问');
+        return;
+      }
+      const text = normalizedText(event.text);
+      const duplicate = this.recent.some(previous => (previous.text === text ||
+        Math.abs(previous.startSample - event.startSample) <= 3200 && Math.abs(previous.endSample - event.endSample) <= 3200
+          && closeTranscript(previous.text, text)) && mirroredAudio(previous, event));
+      if (!duplicate) {
+        this.recent = this.recent.filter(previous => previous.source !== event.source);
+        this.recent.push({ ...event, text });
+        this.onText(event.text, { source: event.source, startSample: event.startSample, endSample: event.endSample });
+      }
+      this.status(duplicate ? '已合并同时收录的相同声音' : label(event.source) + '转写已提交');
+    } else if (event.type === 'silence') {
+      this.status(label(event.source) + '未检测到人声');
+    } else if (event.type === 'capacity') {
+      this.pause();
+    } else if (event.type === 'drained') {
+      this.cancel(); this.onDrained();
+    } else if (event.type === 'error') {
+      this.cancel(); this.onError(new Error(event.message));
+    }
+  }
+  status(message) { this.onStatus(this.full ? '收听已暂停，正在处理积压：' + message : message); }
+  cancel() { this.closed = true; this.pending = []; this.recent = []; }
 }

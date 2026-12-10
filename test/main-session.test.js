@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { DEFAULT_SHORTCUTS, validateShortcuts, shortcutForEvent } from '../src/shortcuts.js';
 import { MeetingEngine } from '../src/meeting-engine.js';
 import { PrompterPublisher, PrompterReceiver } from '../src/prompter-sync.js';
+import { PrompterView } from '../src/prompter-view.js';
 import { randomUUID } from 'node:crypto';
 import { OfflineVoiceInput } from '../src/voice-input.js';
 
@@ -14,7 +15,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 function fixture(overrides = {}) {
   const elements = new Map();
   const element = (id = '') => ({
-    id, value: '', checked: false, hidden: false, disabled: false, srcObject: null, children: [], listeners: {},
+    id, value: '', checked: false, hidden: false, disabled: false, srcObject: null, children: [], listeners: {}, scrollTop: 0,
     classList: { add() {}, remove() {}, toggle() {} }, firstChild: { textContent: '' },
     previousElementSibling: { classList: { toggle() {} } },
     addEventListener(name, handler) { this.listeners[name] = handler; },
@@ -33,7 +34,7 @@ function fixture(overrides = {}) {
     getAudioTracks() { return this.tracks.filter(track => track.kind === 'audio'); }
   }
   const context = {
-    DEFAULT_SHORTCUTS, validateShortcuts, shortcutForEvent, OfflineVoiceInput, MeetingEngine, PrompterPublisher, PrompterReceiver, setupKnowledge() {},
+    DEFAULT_SHORTCUTS, validateShortcuts, shortcutForEvent, OfflineVoiceInput, MeetingEngine, PrompterPublisher, PrompterReceiver, PrompterView, setupKnowledge() {},
     crypto: { randomUUID }, askModel: async () => '测试完整回答',
     __APP_VERSION__: '0.2.0',
     document, Capacitor: { getPlatform: () => 'web' }, defaultRoleForPlatform: () => 'desktop',

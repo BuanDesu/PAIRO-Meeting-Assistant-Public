@@ -28,3 +28,40 @@ main{flex:1;min-height:0;display:flex}.role-view{width:100%;min-height:0;display
 .prompter-entry{flex:none;display:flex;flex-direction:column;gap:8px}.prompter-entry .hint{white-space:pre-wrap}.chat-message.answer[data-status="failed"],.chat-message.answer[data-status="cancelled"]{border-left-color:#a52c26}
 
 #knowledge-list{max-width:900px;margin:auto}.knowledge-path,.knowledge-file{overflow-wrap:anywhere}.knowledge-file{border-top:1px solid #bcbab0;padding:12px 0;font-size:12px}.knowledge-file summary{cursor:pointer;color:#174b96}.knowledge-summary,.knowledge-file blockquote{white-space:pre-wrap;line-height:1.8}.knowledge-file blockquote{max-height:180px;overflow:auto;background:#fffdf7;box-shadow:var(--sunken);padding:12px;margin:8px 0;color:#526173}#knowledge-progress{width:min(100%,320px);margin-right:12px;accent-color:#225fc4}
+
+.voice-preview-strip {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  gap: 0.3em;
+  padding: 6px 8px;
+  margin: 0 0 6px;
+  border: 1px solid #a7b4ca;
+  background: #f4f5f7;
+  color: #173d69;
+  font-size: 0.86rem;
+}
+.voice-preview-strip > span { white-space: nowrap; }
+#voice-preview-text { min-width: 0; overflow: hidden; }
+#speech-progress { width: 100%; margin: 5px 0; accent-color: #316ac5; }
+.speech-models { list-style: none; padding: 0; margin: 12px 0; }
+.speech-models li { padding: 9px 10px; border: 1px solid #aca899; background: #fffdf2; }
+.speech-models li + li { border-top: 0; }
+.speech-models li.selected { box-shadow: inset 3px 0 #316ac5; }
+.speech-models p { margin: 3px 0; font-size: 0.84rem; }
+.speech-models .button { margin-left: 0.7em; }
+
+#message-list { overflow-anchor: none; }
+.conversation-panel .prompter-actions { justify-content: space-between; flex-wrap: nowrap; }
+.conversation-panel .prompter-actions #follow-reading {
+  min-height: 34px;
+  padding: 5px 12px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+#follow-reading.prompter-unread {
+  color: #fff;
+  background: #2354a0;
+  font-weight: 700;
+  text-decoration: none;
+}

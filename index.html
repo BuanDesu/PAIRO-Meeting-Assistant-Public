@@ -43,18 +43,28 @@
 <label for="key-voice"><kbd>02</kbd> 开启 / 关闭语音输入</label><input id="key-voice" class="text-input" value="num2" aria-label="语音快捷键" />
 <label for="key-text"><kbd>03</kbd> 复制选中文字并提问</label><input id="key-text" class="text-input" value="num3" aria-label="选中文字提问快捷键" />
 <label for="key-type-answer"><kbd>⇧03</kbd> 将电脑最新完整回答键入当前输入框</label><input id="key-type-answer" class="text-input" value="Shift+num3" aria-label="回答键入快捷键" />
+<label for="key-commit-voice"><kbd>05</kbd> 立即截断语音并发送</label><input id="key-commit-voice" class="text-input" value="num5" aria-label="立即截断语音并发送快捷键" />
 <label for="key-scroll-up"><kbd>↑</kbd> 手机助手向上滚动</label><input id="key-scroll-up" class="text-input" value="Up" aria-label="向上滚动快捷键" />
 <label for="key-scroll-down"><kbd>↓</kbd> 手机助手向下滚动</label><input id="key-scroll-down" class="text-input" value="Down" aria-label="向下滚动快捷键" />
 </div><div class="pairing-actions"><button class="button button-primary" type="submit">保存快捷键</button><button id="reset-shortcuts" class="button" type="button">恢复默认</button></div></form>
 <label class="check-row hotkey-enable"><input id="shortcuts-enabled" type="checkbox" /><span>启用会议快捷键（仅分享期间生效）</span></label><p id="shortcut-status" class="hint" role="status">未启用；不会占用其他程序按键。</p>
+<p id="shortcut-warning" class="warning-text" role="status" hidden></p>
 <label class="field-label" for="screenshot-question">截图后自动提问</label><input id="screenshot-question" class="text-input" value="请回答图中的问题。" maxlength="500" />
 <div class="settings-divider"></div><h3>回答键入速度</h3><form id="typing-settings-form"><label class="field-label" for="typing-chinese">中文：字/分钟（10–600）</label><input id="typing-chinese" class="text-input" type="number" min="10" max="600" step="1" value="60" required /><label class="field-label" for="typing-english">英文：词/分钟（10–300）</label><input id="typing-english" class="text-input" type="number" min="10" max="300" step="1" value="90" required /><p class="hint">英文按每词 5 个字符折算；中英文混排分别计时。标点和空格按英文字符计时。换行转为空格，不模拟回车键。仅在已点击的普通可编辑输入框键入。</p><div class="pairing-actions"><button class="button" type="submit">保存键入速度</button><span id="typing-settings-status" class="hint" role="status">中文默认 60 字/分钟，英文默认 90 词/分钟</span></div></form>
 <div class="settings-divider"></div><h3>本机离线语音</h3><p class="panel-copy">电脑检测人声并在本机转写。一对一模式不采麦克风。转写音频不会上传给 AI 服务；通过检测的文字由电脑自动提问。</p>
-<div class="form-grid"><div><label class="field-label" for="speech-language">识别语言</label><select class="text-input" id="speech-language"><option value="auto">自动识别</option><option value="zh">中文</option><option value="en">英文</option></select></div>
-<div><label class="field-label" for="speech-profile">离线模型</label><select class="text-input" id="speech-profile"><option value="balanced">均衡 · 60 MB</option><option value="quality">高质量 · 190 MB</option><option value="light">轻量 · 78 MB</option></select></div></div>
-<p class="hint">会议以普通话为主时可选中文；中英文交替时可选自动。电脑转写跟不上时可改用均衡或轻量模型。</p>
-<div class="pairing-actions"><button id="install-speech" class="button" type="button">下载离线语音组件</button><span id="speech-status" class="hint" role="status">尚未检测离线组件</span></div>
-<p class="warning-text">会议前先完成设置；更换音频来源需要重新开始分享。</p></section></section><section class="workspace-page" id="desktop-assistant-page" hidden aria-labelledby="desktop-assistant-title"><div class="page-heading"><div><span class="eyebrow">PAIRO / 04 · MODEL</span><h1 id="desktop-assistant-title">会议助手设置</h1><p>把你熟悉的模型带到会议里。</p></div></div><section class="panel model-panel">
+<div class="form-grid"><div><label class="field-label" for="speech-language">识别语言</label><select class="text-input" id="speech-language"><option value="auto">中英双语自动混识</option><option value="zh">优先中文</option><option value="en">优先英文</option></select></div>
+<div><label class="field-label" for="speech-profile">离线模型</label><select class="text-input" id="speech-profile"></select></div>
+<div><label class="field-label" for="speech-provider">执行后端</label><select class="text-input" id="speech-provider"><option value="cpu">CPU（默认）</option><option value="directml">DirectML（Windows GPU）</option></select></div>
+<div><label class="field-label" for="speech-mirror">下载线路</label><select class="text-input" id="speech-mirror"><option value="auto">自动选择</option><option value="cn">优先国内镜像（ModelScope / HF 镜像）</option><option value="global">国际源</option></select></div></div>
+<p class="hint" id="speech-provider-status" role="status"></p>
+<div class="pairing-actions"><button id="install-speech" class="button" type="button">下载所选语音组件</button><span id="speech-status" class="hint" role="status">尚未检测离线组件</span></div>
+<progress id="speech-progress" aria-label="离线语音下载进度" max="100" hidden></progress>
+<ul id="speech-models" class="speech-models" aria-label="可选离线语音模型"></ul>
+<button id="speech-clean-legacy" class="button" type="button" hidden>清理旧版语音缓存</button>
+<label class="check-row"><input id="speech-knowledge-hotwords" type="checkbox" checked /><span>使用已就绪的知识库术语</span></label>
+<form id="speech-hotwords-form"><label class="field-label" for="speech-hotwords">自定义热词</label><textarea id="speech-hotwords" class="text-input" rows="3" maxlength="3000" placeholder="每行一个术语，例如 MCP"></textarea>
+<p class="hint">快速和均衡档也支持“同音写法 =&gt; 术语”。</p><button id="speech-hotwords-save" class="button" type="submit">保存自定义热词</button></form>
+<p class="hint">原生流式档始终识别中英混读。DirectML 需要兼容的运行时和显卡，无法启用时使用 CPU。</p></section></section><section class="workspace-page" id="desktop-assistant-page" hidden aria-labelledby="desktop-assistant-title"><div class="page-heading"><div><span class="eyebrow">PAIRO / 04 · MODEL</span><h1 id="desktop-assistant-title">会议助手设置</h1><p>把你熟悉的模型带到会议里。</p></div></div><section class="panel model-panel">
                 <div class="panel-heading"><div><span class="section-kicker">MODEL SETUP</span><h2>API-KEY 配置</h2></div><span class="step-mark">04</span></div>
                 <div class="form-grid">
                   <div class="span-two"><label class="field-label" for="llm-endpoint">API 地址（Chat Completions）</label><input class="text-input" id="llm-endpoint" type="url" placeholder="https://api.example.com/v1/chat/completions" /></div>
@@ -91,9 +101,10 @@
               </section><div class="inset-note">电脑与手机需要连接同一局域网。也可以让电脑连接此手机的热点。</div></section>
 <section class="workspace-page assistant-page" id="mobile-chat-page" hidden aria-labelledby="mobile-chat-title"><h1 id="mobile-chat-title" class="sr-only">会议助手</h1><section class="panel conversation-panel">
                 <div class="panel-heading"><div><span class="section-kicker">COPILOT</span><h2>会议助手 · 提词器</h2></div><span class="status-pill">电脑实时提词</span></div>
+                <div id="voice-preview-strip" class="voice-preview-strip" hidden aria-label="上位机实时字幕"><span id="voice-preview-label">正在接听上位机……</span><span id="voice-preview-text"></span></div>
                 <div class="attachment-strip" id="attachment-strip" hidden><img id="attachment-thumb" alt="最近收到的桌面截图" /><div><span class="micro-label">已附加桌面截图</span><span class="attachment-caption">由电脑处理</span></div></div>
                 <div class="message-list" id="message-list" aria-live="polite"><div class="conversation-empty" id="conversation-empty"><span class="empty-orbit">✳</span><strong>你的下一句，就在这里</strong><p>电脑静默投送问题，回答只在此处显示。像一份持续更新的演讲稿。</p></div></div>
-<div class="pairing-actions"><span class="hint" id="prompter-status">等待电脑同步提词</span><button class="text-button" id="follow-reading" type="button">跟随最新</button></div>
+<div class="pairing-actions prompter-actions"><span class="hint" id="prompter-status">等待电脑同步提词</span><button class="text-button" id="follow-reading" type="button" aria-controls="message-list" aria-live="polite" title="跳到最新回复开头" disabled>最新回复</button></div>
               </section><details class="live-monitor" id="live-monitor"><summary>一对一会议 · 查看电脑画面与声音</summary><section class="panel monitor-panel">
                 <div class="panel-heading"><div><span class="section-kicker">DESKTOP MONITOR</span><h2>实时桌面</h2></div><button id="enable-audio" class="text-button" type="button">开启声音</button></div>
                 <div class="screen-frame remote-frame">

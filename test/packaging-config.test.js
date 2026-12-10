@@ -19,6 +19,11 @@ test('defines portable Windows and Capacitor Android outputs', async () => {
   assert.notEqual(pkg.build.win.signAndEditExecutable, false);
   assert.ok(pkg.build.files.includes('src/protocol.js'));
   assert.ok(pkg.build.files.includes('!node_modules/@capacitor/**/*'));
+  assert.equal(pkg.build.asar, false);
+  assert.equal(pkg.build.npmRebuild, false);
+  assert.ok(pkg.dependencies.koffi);
+  assert.ok(pkg.build.files.some(pattern => pattern.includes('ws|opencc-js|pinyin-pro|koffi|@koromix')));
+  assert.ok(pkg.build.files.includes('!node_modules/@koromix/!(koffi-win32-x64)/**/*'));
   assert.match(pkg.scripts['desktop:portable'], /build-desktop/);
   const options = desktopBuildOptions(pkg, 'verified-electron.zip', '/project');
   assert.equal(options.projectDir, '/project');

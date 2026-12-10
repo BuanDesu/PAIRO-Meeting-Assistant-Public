@@ -28,3 +28,57 @@ test('slow transport coalesces updates with only one in-flight bounded send', as
   assert.equal(messages.length, 2); assert.equal(messages[1].entries[0].text, '99');
   assert.ok(messages[1].revision > messages[0].revision); release(); p.disconnected();
 });
+
+test('voice preview has its own bounded revision sequence and hides on disconnect', () => {
+  const views = [], snapshots = [];
+  const r = new PrompterReceiver({ render: value => snapshots.push(value), renderPreview: value => views.push(value) });
+  const { nonce } = r.connect();
+  const message = { type: 'voice-preview', nonce, revision: 1, active: true, text: '正在识别' };
+  assert.equal(r.receive({ ...message, nonce: 'old-nonce' }), false);
+  assert.equal(r.receive({ ...message, revision: -1 }), false);
+  assert.equal(r.receive({ ...message, revision: 10, text: 'x'.repeat(1001) }), false);
+  assert.equal(r.receive({ ...message, active: 'true' }), false);
+  assert.equal(r.receive(message), true);
+  assert.equal(r.receive(message), false);
+  assert.equal(r.receive({ ...message, revision: 0 }), false);
+  assert.equal(r.receive({ type: 'prompter-state', nonce, revision: 0, ...snap() }), true);
+  assert.equal(views.at(-1).text, '正在识别');
+  assert.equal(snapshots.length, 1);
+  assert.equal(r.receive({ ...message, revision: 2, active: false }), false);
+  assert.equal(r.receive({ ...message, revision: 2, active: false, text: '' }), true);
+  assert.equal(views.at(-1).active, false);
+  assert.equal(r.receive({ ...message, revision: 3 }), true);
+  r.disconnect();
+  assert.equal(views.at(-1).active, false);
+  assert.equal(r.receive({ ...message, revision: 4 }), false);
+  assert.notEqual(r.connect().nonce, nonce);
+  assert.equal(r.receive({ ...message, revision: 5 }), false);
+});
+
+test('publisher merges voice partials at 250 ms and sends a stop without the throttle', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const messages = [];
+  const p = new PrompterPublisher({ snapshot: () => snap(), send: async message => { messages.push(message); } });
+  p.ready({ type: 'prompter-ready', nonce: 'connection-123' });
+  const voice = () => messages.filter(message => message.type === 'voice-preview');
+  p.preview(true, '第一段');
+  t.mock.timers.tick(150);
+  p.preview(true, 'x'.repeat(1020) + '字幕末尾');
+  t.mock.timers.tick(99);
+  assert.equal(voice().length, 0);
+  t.mock.timers.tick(1);
+  await Promise.resolve();
+  assert.equal(voice().length, 1);
+  assert.equal(voice()[0].text.length, 1000);
+  assert.ok(voice()[0].text.endsWith('字幕末尾'));
+  p.preview(true, '随后变化');
+  p.preview(false);
+  await Promise.resolve();
+  assert.equal(voice().length, 2);
+  assert.ok(voice()[1].revision > voice()[0].revision);
+  assert.equal(voice()[1].active, false);
+  assert.equal(voice()[1].text, '');
+  t.mock.timers.tick(500);
+  assert.equal(voice().length, 2);
+  p.disconnected();
+});

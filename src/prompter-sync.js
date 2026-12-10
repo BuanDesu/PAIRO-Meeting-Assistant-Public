@@ -12,18 +12,24 @@ export function validSnapshot(value) {
 // Coalesce cumulative snapshots: at most one send in flight and one pending state.
 // DataChannelTransport supplies ordered chunks, queue limits and bufferedAmount backpressure.
 export class PrompterPublisher {
-  constructor({ send, snapshot, delay = 70, onDelivery = () => {} }) {
-    Object.assign(this, { send, snapshot, delay, onDelivery }); this.revision = 0; this.nonce = ''; this.dirty = false;
+  constructor({ send, snapshot, delay = 70, previewDelay = 250, onDelivery = () => {} }) {
+    Object.assign(this, { send, snapshot, delay, previewDelay, onDelivery });
+    this.revision = this.previewRevision = 0;
+    this.nonce = ''; this.dirty = false; this.previewDirty = false;
+    this.voice = { active: false, text: '' };
   }
   ready(message) {
     if (message.type !== 'prompter-ready' || !validId(message.nonce)) return;
     if (message.nonce !== this.nonce) this.clearDelivery();
     this.nonce = message.nonce; this.changed();
+    if (this.voice.active) { this.previewDirty = true; this.schedulePreview(); }
     this.onDelivery();
   }
   clearDelivery() { this.sent = null; this.failed = false; }
   disconnected() {
     this.nonce = ''; clearTimeout(this.timer); this.timer = null;
+    clearTimeout(this.previewTimer); this.previewTimer = null;
+    this.previewDirty = false; this.voice = { active: false, text: '' };
     this.clearDelivery(); this.onDelivery();
   }
   delivery(session, entryId) {
@@ -54,14 +60,51 @@ export class PrompterPublisher {
     }
     finally { this.sending = false; if (this.dirty) this.changed(); }
   }
+  preview(active, text = '') {
+    text = active ? text.slice(-1000) : '';
+    if (this.voice.active === active && this.voice.text === text) return;
+    this.voice = { active, text }; this.previewDirty = true;
+    if (!active) { clearTimeout(this.previewTimer); this.previewTimer = null; }
+    this.schedulePreview();
+  }
+  schedulePreview() {
+    if (!this.nonce || this.previewSending || this.previewTimer || !this.previewDirty) return;
+    if (!this.voice.active) { void this.flushPreview(); return; }
+    this.previewTimer = setTimeout(() => {
+      this.previewTimer = null;
+      void this.flushPreview();
+    }, this.previewDelay);
+  }
+  async flushPreview() {
+    if (!this.nonce || this.previewSending || !this.previewDirty) return;
+    this.previewSending = true; this.previewDirty = false;
+    try {
+      await this.send({ type: 'voice-preview', nonce: this.nonce, revision: ++this.previewRevision, ...this.voice });
+    } catch { /* A later preview or reconnection can retry independently of the history. */ }
+    finally { this.previewSending = false; this.schedulePreview(); }
+  }
 }
 export class PrompterReceiver {
-  constructor({ render, id = () => crypto.randomUUID() }) { this.render = render; this.id = id; this.nonce = ''; this.revision = -1; }
-  connect() { this.nonce = this.id(); this.revision = -1; return { type: 'prompter-ready', nonce: this.nonce }; }
-  disconnect() { this.nonce = ''; }
+  constructor({ render, renderPreview = () => {}, id = () => crypto.randomUUID() }) {
+    Object.assign(this, { render, renderPreview, id });
+    this.nonce = ''; this.revision = this.previewRevision = -1;
+  }
+  connect() {
+    this.disconnect();
+    this.nonce = this.id(); this.revision = this.previewRevision = -1;
+    return { type: 'prompter-ready', nonce: this.nonce };
+  }
+  disconnect() { this.nonce = ''; this.renderPreview({ active: false, text: '' }); }
   receive(message) {
-    if (message.type !== 'prompter-state' || !this.nonce || message.nonce !== this.nonce
-      || !Number.isSafeInteger(message.revision) || message.revision <= this.revision || !validSnapshot(message)) return false;
+    if (!this.nonce || message?.nonce !== this.nonce || !Number.isSafeInteger(message.revision)) return false;
+    if (message.type === 'voice-preview') {
+      if (message.revision <= this.previewRevision || typeof message.active !== 'boolean' ||
+          typeof message.text !== 'string' || message.text.length > 1000 || (!message.active && message.text)) return false;
+      this.previewRevision = message.revision;
+      this.renderPreview(message);
+      return true;
+    }
+    if (message.type !== 'prompter-state' || message.revision <= this.revision || !validSnapshot(message)) return false;
     this.revision = message.revision; this.render(message); return true;
   }
 }

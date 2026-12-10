@@ -2,6 +2,8 @@
 def pairoVersion = new groovy.json.JsonSlurper().parse(new File(rootProject.projectDir, 'pairo-version.json'))
 android.defaultConfig.versionName = pairoVersion.version
 android.defaultConfig.versionCode = pairoVersion.androidVersionCode
+// Kotlin's optional coroutine debugger payload is unused by the app.
+android.packaging.resources.excludes.add('DebugProbesKt.bin')
 
 // Opt-in parallel debug build; release and the standard debug ID are untouched.
 if (System.getenv('PAIRO_ANDROID_QA') == '1') {

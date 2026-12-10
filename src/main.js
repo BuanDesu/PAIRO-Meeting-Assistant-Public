@@ -6,6 +6,7 @@ import { PeerSession } from './peer-session.js';
 import { askModel } from './llm.js';
 import { MeetingEngine } from './meeting-engine.js';
 import { PrompterPublisher, PrompterReceiver } from './prompter-sync.js';
+import { PrompterView } from './prompter-view.js';
 import { setupKnowledge } from './knowledge-ui.js';
 import { defaultRoleForPlatform } from './platform.js';
 import { createPairingCode, parsePairingCode, checkSignaling, scanFailureMessage } from './pairing.js';
@@ -13,13 +14,13 @@ import { cropCanvas, screenshotPayload } from './screenshot.js';
 import { selectScreenshotRegion } from './screenshot-region.js';
 import { connectionDiagnostics } from './diagnostics.js';
 import { RELEASES_URL, checkLatestRelease, updateMessage } from './updates.js';
-import { DEFAULT_SHORTCUTS, validateShortcuts, shortcutForEvent } from './shortcuts.js';
+import { DEFAULT_SHORTCUTS, validateShortcuts, shortcutForEvent, migratedShortcutWarning } from './shortcuts.js';
 import { OfflineVoiceInput } from './voice-input.js';
 
 const $ = id => document.getElementById(id);
 const state = {
-  role: 'desktop', peer: null, displayStream: null, outgoingStream: null, recognition: null,
-  voiceActive: false, voiceBuffer: '', voiceTimer: null, requestCount: 0,
+  role: 'desktop', peer: null, displayStream: null, outgoingStream: null,
+  voiceActive: false, requestCount: 0,
   latestImage: '', chatHistory: [], lastAnswer: '', toastTimer: null, lanAddresses: [],
   captureGeneration: 0, room: '', pendingCapture: null, approvedPhone: false,
   modelQueue: Promise.resolve(), modelPending: 0, nativeSignalBase: '',
@@ -30,8 +31,8 @@ const state = {
   pages: { desktop: 'pair', mobile: 'pair' }, shortcuts: { ...DEFAULT_SHORTCUTS }, shortcutsEnabled: false,
   typingRequest: null, typingBusy: false, typingGeneration: 0,
   selectionGeneration: 0,
-  voiceInput: null, voiceGeneration: 0, manualReading: false,
-  speechInfo: null, speechUpdating: false,
+  voiceInput: null, voiceGeneration: 0,
+  speechInfo: null, speechUpdating: false, shortcutMigration: '',
 };
 const meeting = new MeetingEngine({
   ask: askModel,
@@ -56,7 +57,8 @@ const meeting = new MeetingEngine({
 });
 const publisher = new PrompterPublisher({ snapshot: () => meeting.snapshot(), onDelivery: updateModelQueue,
   send: message => state.peer?.phase === 'connected' ? state.peer.send(message) : Promise.reject(new Error('连接未就绪')) });
-const receiver = new PrompterReceiver({ render: renderPrompter });
+const prompterView = new PrompterView({ list: $('message-list'), empty: $('conversation-empty'), follow: $('follow-reading') });
+const receiver = new PrompterReceiver({ render: renderPrompter, renderPreview: renderVoicePreview });
 let connectedPeer = null;
 const preferenceKey = 'pairo.preferences.v1';
 const saved = readPreferences();
@@ -97,16 +99,16 @@ function resetConversation() {
   state.selectionGeneration += 1;
   invalidateTyping();
   cancelScreenshot();
+  if (state.voiceActive) stopVoice();
   meeting.clear();
   if (state.role === 'mobile') receiver.disconnect();
   state.retryRequest = null;
   updateModelQueue();
   state.latestImage = '';
   state.chatHistory = [];
-  state.lastAnswer = ''; state.manualReading = false;
+  state.lastAnswer = '';
   $('send-button').disabled = false;
-  $('message-list').querySelectorAll('.prompter-entry, .chat-message').forEach(node => node.remove());
-  $('conversation-empty').hidden = false;
+  prompterView.reset();
   $('attachment-strip').hidden = true;
   $('attachment-thumb').removeAttribute('src');
   $('desktop-answer').textContent = '';
@@ -147,28 +149,17 @@ function cancelModelRequests(showMessage = true) {
   if (showMessage) toast('已取消等待；服务商已接收的请求仍可能计入用量');
 }
 function renderPrompter(snapshot) {
-  const list = $('message-list');
-  const present = new Set(snapshot.entries.map(e => e.id));
-  for (const node of list.querySelectorAll('[data-request-id]')) if (!present.has(node.dataset.requestId)) node.remove();
-  $('conversation-empty').hidden = snapshot.entries.length > 0;
-  for (const entry of snapshot.entries) {
-    let node = [...list.querySelectorAll('[data-request-id]')].find(n => n.dataset.requestId === entry.id);
-    if (!node) {
-      node = document.createElement('div'); node.dataset.requestId = entry.id;
-      node.className = 'prompter-entry';
-      for (const className of ['chat-message incoming', 'chat-message answer', 'hint']) {
-        const child = document.createElement('div'); child.className = className; node.append(child);
-      }
-      list.append(node);
-    }
-    node.children[0].textContent = entry.question;
-    node.children[1].textContent = entry.text || ({ queued: '等待电脑回答…', generating: '电脑正在回答…', cancelled: '已取消', failed: '回答失败' }[entry.status] || '');
-    node.children[1].dataset.status = entry.status;
-    node.children[2].textContent = (entry.error || ({ queued: '已排队', generating: '回答中 · 尚未完成', complete: '回答完成', cancelled: '已取消 · 尚未完成', failed: '失败 · 尚未完成' }[entry.status])) + (entry.sources.length ? '\n参考：' + entry.sources.join('、') : '');
-  }
   if (snapshot.entries.length) navigatePage('mobile', 'chat');
+  prompterView.render(snapshot);
   $('prompter-status').textContent = '已同步 · 仅在电脑提问';
-  if (!state.manualReading) list.scrollTop = list.scrollHeight;
+}
+
+function renderVoicePreview({ active, text }) {
+  const strip = $('voice-preview-strip'), caption = $('voice-preview-text');
+  strip.hidden = !active;
+  $('voice-preview-label').textContent = text ? '正在接听上位机：' : '正在接听上位机……';
+  caption.textContent = text;
+  caption.scrollLeft = caption.scrollWidth;
 }
 
 function resetMobileMedia() {
@@ -274,6 +265,7 @@ async function dispatchDesktopHotkey(action) {
   if (state.role !== 'desktop' || !state.displayStream) return;
   if (action === 'screenshot') void takeScreenshot(false, true);
   if (action === 'voice') state.voiceActive ? stopVoice(true) : startVoice();
+  if (action === 'commit-voice' && state.voiceActive) void state.voiceInput?.commit();
   if (action === 'text') {
     const peer = state.peer, generation = state.selectionGeneration;
     if (peer?.phase !== 'connected') return toast('请先等待手机连接成功');
@@ -560,7 +552,7 @@ async function takeScreenshot(region = false) {
 
 async function startVoice() {
   if (!state.peer || state.peer.phase !== 'connected') return toast('请先等待手机连接成功');
-  if (!window.desktopBridge?.transcribeAudio) return toast('离线转写需要 Windows 桌面程序');
+  if (!window.desktopBridge?.startSpeech) return toast('离线转写需要 Windows 桌面程序');
   if (state.voiceActive) return;
   if (state.speechUpdating) return toast('请等待离线语音设置或下载完成');
   const generation = ++state.voiceGeneration, peer = state.peer;
@@ -573,28 +565,47 @@ async function startVoice() {
     if (!status.ready) throw new Error('请先在快捷键设置中下载所选的离线语音组件');
     const tracks = state.outgoingStream?.getAudioTracks().filter(track => track.readyState === 'live') || [];
     if (!tracks.length) throw new Error('没有可用音频，请重新分享并启用所需音频来源');
+    const inputs = tracks.map(track => ({ track, source: state.displayStream?.getAudioTracks().includes(track) ? 'system' : 'microphone' }));
+    const preferred = inputs.some(input => input.source === 'system') ? 'system' : 'microphone';
+    const current = () => generation === state.voiceGeneration && state.peer === peer && peer.phase === 'connected';
     const input = new OfflineVoiceInput({
-      transcribe: (pcm, source) => window.desktopBridge.transcribeAudio(pcm, source),
-      onText: text => { if (generation === state.voiceGeneration && state.peer === peer && peer.phase === 'connected') void sendDesktopQuestion(text); },
+      bridge: window.desktopBridge,
+      onText: text => { if (current()) void sendDesktopQuestion(text); },
+      onPreview: ({ source, text, seconds }) => {
+        if (current() && source === preferred) publisher.preview(true, text || (seconds ? '已收音 ' + seconds.toFixed(1) + ' 秒' : ''));
+      },
       onStatus: text => { if (generation === state.voiceGeneration) toast(text); },
-      onError: error => { if (generation === state.voiceGeneration) { stopVoice(false); toast(error.message || '离线转写失败'); } },
+      onError: error => {
+        if (generation !== state.voiceGeneration) return;
+        state.speechInfo.failure = error.message || '离线转写失败';
+        state.speechInfo.providerStatus = null;
+        stopVoice();
+        toast(state.speechInfo.failure);
+      },
+      onDrained: () => {
+        if (generation === state.voiceGeneration) { stopVoice(); toast('积压语音已处理，收听已停止'); }
+      },
     });
     state.voiceInput = input;
-    await input.start(tracks.map(track => ({ track, source: state.displayStream?.getAudioTracks().includes(track) ? 'system' : 'microphone' })));
+    const backend = await input.start(inputs);
     if (generation !== state.voiceGeneration) { await input.stop(); return; }
+    if (!backend) throw new Error('未开启离线语音，请重试');
+    state.speechInfo = { ...status, providerStatus: backend, failure: '' };
+    updateSpeechControls();
+    publisher.preview(true);
     $('toggle-voice').classList.add('listening');
     $('toggle-voice').firstChild.textContent = '● 停止离线语音 ';
-    toast('本机离线转写中');
+    toast(backend.fallback ? backend.fallback + '，已使用 CPU 转写' : '本机离线转写中');
     void peer.send({ type: 'notice', text: $('meeting-mode').value === 'one-to-one' ? '系统声音离线转写已开启，问题会持续自动提交。' : '麦克风与系统声音离线转写已开启，问题会自动提交。' }).catch(() => {});
   } catch (error) { if (generation === state.voiceGeneration) { stopVoice(false); toast(error.message); } }
 }
 function stopVoice() {
   const wasActive = state.voiceActive;
   state.voiceGeneration += 1; state.voiceActive = false;
+  publisher.preview(false);
   updateSpeechControls();
   const input = state.voiceInput; state.voiceInput = null;
   void input?.stop().catch(() => {});
-  void window.desktopBridge?.cancelTranscription?.().catch(() => {});
   $('toggle-voice').classList.remove('listening');
   $('toggle-voice').firstChild.textContent = '◖ 离线语音输入 ';
   if (wasActive && state.peer?.phase === 'connected') void state.peer.send({ type: 'notice', text: '语音输入已停止，未完成的转写已取消。' }).catch(() => {});
@@ -629,8 +640,8 @@ function attachRemoteStream(stream, sharing = null) {
 async function handleMobileMessage(message) {
   if (receiver.receive(message)) return;
   if (message.type === 'control' && ['scroll-up', 'scroll-down'].includes(message.action)) {
-    navigatePage('mobile', 'chat'); state.manualReading = true;
-    $('message-list').scrollBy({ top: (message.action === 'scroll-up' ? -1 : 1) * $('message-list').clientHeight * 0.65, behavior: 'auto' });
+    navigatePage('mobile', 'chat');
+    prompterView.scrollPage(message.action === 'scroll-up' ? -1 : 1);
   }
 }
 async function submitQuestion(question, image = '') {
@@ -662,18 +673,25 @@ function navigatePage(role, page) {
 function renderShortcutSettings() {
   for (const action of Object.keys(DEFAULT_SHORTCUTS)) $('key-' + action).value = state.shortcuts[action];
   $('shortcuts-enabled').checked = state.shortcutsEnabled;
+  const warning = $('shortcut-warning');
+  const returnWarning = Object.values(state.shortcuts).some(binding => /^(?:Return|Enter)$/iu.test(binding))
+    ? '启用会议快捷键期间，单独的回车键会被拦截。' : '';
+  warning.textContent = [state.shortcutMigration, returnWarning].filter(Boolean).join(' ');
+  warning.hidden = !warning.textContent;
 }
 async function syncShortcuts(save = false) {
   try {
     const result = await window.desktopBridge?.configureShortcuts?.({ bindings: state.shortcuts, enabled: state.shortcutsEnabled, active: Boolean(state.displayStream) && state.role === 'desktop', save });
-    if (result) { state.shortcuts = result.bindings; state.shortcutsEnabled = result.enabled; }
+    if (result) { state.shortcuts = result.bindings; state.shortcutsEnabled = result.enabled; state.shortcutMigration = result.warning || ''; }
+    else if (save) state.shortcutMigration = '';
+    if (save) renderShortcutSettings();
     $('shortcut-status').textContent = state.shortcutsEnabled
       ? (state.displayStream ? '快捷键已启用；方向键用于手机阅读。' : '已启用，开始分享后占用按键，结束后释放。') : '快捷键未启用，不占用其他程序按键。';
     if (save && !window.desktopBridge) localStorage.setItem('pairo.shortcuts.v1', JSON.stringify({ bindings: state.shortcuts, enabled: state.shortcutsEnabled }));
     return true;
   } catch (error) {
     const previous = await window.desktopBridge?.getShortcuts?.().catch(() => null);
-    if (previous) { state.shortcuts = previous.bindings; state.shortcutsEnabled = previous.enabled; }
+    if (previous) { state.shortcuts = previous.bindings; state.shortcutsEnabled = previous.enabled; state.shortcutMigration = previous.warning || ''; }
     renderShortcutSettings(); $('shortcut-status').textContent = error.message || '快捷键注册失败';
     return false;
   }
@@ -681,7 +699,10 @@ async function syncShortcuts(save = false) {
 async function loadWorkspaceSettings() {
   try {
     const saved = window.desktopBridge?.getShortcuts ? await window.desktopBridge.getShortcuts() : JSON.parse(localStorage.getItem('pairo.shortcuts.v1') || 'null');
-    if (saved) { state.shortcuts = validateShortcuts(saved.bindings); state.shortcutsEnabled = saved.enabled === true; }
+    if (saved) {
+      state.shortcuts = validateShortcuts(saved.bindings); state.shortcutsEnabled = saved.enabled === true;
+      state.shortcutMigration = saved.warning || migratedShortcutWarning(saved.bindings, state.shortcuts);
+    }
     renderShortcutSettings();
     const typing = await window.desktopBridge?.readTypingSettings?.();
     if (typing) { $('typing-chinese').value = typing.chineseCpm; $('typing-english').value = typing.englishWpm; }
@@ -710,34 +731,110 @@ $('meeting-mode').addEventListener('change', () => {
   $('capture-mic').checked = !single; $('capture-mic').disabled = single;
   $('capture-system-audio').checked = true; $('capture-system-audio').disabled = single;
 });
+const speechFields = new Map([
+  ['speech-language', 'language'], ['speech-profile', 'profile'], ['speech-provider', 'provider'], ['speech-mirror', 'mirror'],
+]);
+const showBytes = bytes => (bytes / 1000000).toLocaleString('zh-CN', { maximumFractionDigits: 1 }) + ' MB';
+
+function renderSpeechModels(info, disabled) {
+  const list = $('speech-models'), select = $('speech-profile');
+  if (!info) return;
+  if (select.options.length !== info.profiles.length) {
+    select.replaceChildren(...info.profiles.map(model => new Option(model.name, model.profile)));
+  }
+  list.replaceChildren(...info.profiles.map(model => {
+    const row = document.createElement('li'), title = document.createElement('strong');
+    title.textContent = model.name;
+    row.classList.toggle('selected', model.profile === info.settings.profile);
+    const summary = document.createElement('p');
+    summary.textContent = model.description;
+    const details = document.createElement('p');
+    details.textContent = [
+      '下载 ' + showBytes(model.downloadBytes), '内存 ' + model.ram, model.hardware, model.speed, model.mode, model.license,
+    ].join(' · ');
+    details.title = model.licenseUrl;
+    const cache = document.createElement('span');
+    cache.className = 'hint';
+    const cacheStatus = model.ready ? '已下载 · ' + showBytes(model.diskBytes)
+      : model.diskBytes ? '部分缓存 · ' + showBytes(model.diskBytes) : '未下载';
+    cache.textContent = cacheStatus + ' · ' + (model.cnMirror ? '可选国内镜像' : '国际源');
+    row.append(title, summary, details, cache);
+    if (model.diskBytes) {
+      const remove = document.createElement('button');
+      remove.className = 'button button-quiet';
+      remove.type = 'button';
+      remove.disabled = disabled;
+      remove.dataset.deleteSpeech = model.profile;
+      remove.textContent = '删除缓存';
+      remove.setAttribute('aria-label', '删除 ' + model.name + ' 缓存');
+      row.append(remove);
+    }
+    return row;
+  }));
+}
 function updateSpeechControls(message = '') {
   const info = state.speechInfo;
   const disabled = state.voiceActive || state.speechUpdating || !info?.supported;
-  for (const [id, key] of [['speech-language', 'language'], ['speech-profile', 'profile']]) {
+  renderSpeechModels(info, disabled);
+  for (const [id, key] of speechFields) {
     $(id).disabled = disabled;
     if (info?.settings && !state.speechUpdating) $(id).value = info.settings[key];
   }
+  const words = $('speech-hotwords'), knowledge = $('speech-knowledge-hotwords');
+  words.disabled = knowledge.disabled = $('speech-hotwords-save').disabled = disabled;
+  if (info?.settings && !state.speechUpdating) {
+    knowledge.checked = info.settings.useKnowledgeHotwords;
+    if (words.defaultValue !== info.settings.customHotwords) words.value = words.defaultValue = info.settings.customHotwords;
+  }
   $('install-speech').disabled = disabled || info?.ready;
-  $('speech-status').textContent = message || (info?.ready ? '离线组件已就绪 · 本机转写' :
-    info?.supported ? `此档还需下载约 ${Math.ceil(info.downloadBytes / 1000000)} MB` : '在 Windows x64 桌面程序中使用');
+  const clean = $('speech-clean-legacy');
+  clean.hidden = !info?.legacyPresent;
+  clean.disabled = disabled;
+  if (info?.legacyPresent) clean.textContent = '清理旧版语音缓存 · ' + showBytes(info.legacyBytes);
+  const backend = info?.providerStatus;
+  $('speech-provider-status').textContent = backend?.fallback ? backend.fallback + '，当前使用 CPU。'
+    : backend ? '当前后端：' + (backend.provider === 'cpu' ? 'CPU' : 'DirectML')
+    : info?.settings?.provider === 'directml' ? '重新开启语音时检测 DirectML 可用性。' : '';
+  $('speech-status').textContent = message || info?.failure || (info?.ready ? '离线组件已就绪 · 本机转写'
+    : info?.supported ? '此档还需下载 ' + showBytes(info.downloadBytes) : '在 Windows x64 桌面程序中使用');
 }
 async function updateSpeech(operation, working) {
   if (state.speechUpdating || state.voiceActive) return;
-  state.speechUpdating = true; updateSpeechControls(working);
+  state.speechUpdating = true;
+  updateSpeechControls(working);
   let errorMessage = '';
   try { state.speechInfo = await operation(); }
-  catch (error) { errorMessage = error.message || '离线语音设置未完成，可稍后重试'; }
-  finally { state.speechUpdating = false; updateSpeechControls(errorMessage); }
+  catch (error) {
+    errorMessage = error.message || '离线语音设置未完成，可稍后重试';
+    state.speechInfo = await window.desktopBridge.speechStatus().catch(() => state.speechInfo);
+  } finally {
+    state.speechUpdating = false; updateSpeechControls(errorMessage);
+  }
 }
-for (const id of ['speech-language', 'speech-profile']) $(id).addEventListener('change', () => {
-  const value = { language: $('speech-language').value, profile: $('speech-profile').value };
-  void updateSpeech(() => window.desktopBridge.configureSpeech(value), '正在保存离线语音设置…');
+function saveSpeech(changes) {
+  return updateSpeech(() => window.desktopBridge.configureSpeech({ ...state.speechInfo.settings, ...changes }), '正在保存离线语音设置…');
+}
+for (const [id, key] of speechFields) $(id).addEventListener('change', () => void saveSpeech({ [key]: $(id).value }));
+$('speech-knowledge-hotwords').addEventListener('change', () => void saveSpeech({ useKnowledgeHotwords: $('speech-knowledge-hotwords').checked }));
+$('speech-hotwords-form').addEventListener('submit', event => {
+  event.preventDefault();
+  void saveSpeech({ customHotwords: $('speech-hotwords').value });
 });
-$('install-speech').addEventListener('click', () => void updateSpeech(async () => {
-  try { await window.desktopBridge.installSpeech(); }
-  catch (error) { state.speechInfo = await window.desktopBridge.speechStatus().catch(() => state.speechInfo); throw error; }
-  return window.desktopBridge.speechStatus();
-}, '正在下载所选组件，完成后可离线使用…'));
+$('install-speech').addEventListener('click', () => void updateSpeech(() => window.desktopBridge.installSpeech(), '正在准备下载…'));
+$('speech-models').addEventListener('click', event => {
+  const profile = event.target.closest('[data-delete-speech]')?.dataset.deleteSpeech;
+  if (profile) void updateSpeech(() => window.desktopBridge.deleteSpeechModel(profile), '正在删除所选档位缓存…');
+});
+$('speech-clean-legacy').addEventListener('click', () => void updateSpeech(() => window.desktopBridge.cleanSpeechLegacy(), '正在清理旧版语音缓存…'));
+window.desktopBridge?.onSpeechProgress?.(({ phase, received, total, host }) => {
+  const bar = $('speech-progress');
+  bar.hidden = phase === 'idle';
+  if (phase === 'idle') return;
+  bar.max = total; bar.value = received;
+  $('speech-status').textContent = phase === 'verify' ? '正在校验并安装…'
+    : '正在下载 · ' + showBytes(received) + ' / ' + showBytes(total) + ' · ' + host;
+});
+
 $('typing-settings-form').addEventListener('submit', async event => {
   event.preventDefault();
   if (!window.desktopBridge?.saveTypingSettings) { $('typing-settings-status').textContent = '请使用 Windows 桌面程序'; return; }
@@ -747,10 +844,6 @@ $('typing-settings-form').addEventListener('submit', async event => {
   } catch (error) { $('typing-settings-status').textContent = error.message; }
 });
 $('stop-typing').addEventListener('click', () => { invalidateTyping(); toast('已停止回答键入'); });
-$('message-list').addEventListener('scroll', () => {
-  const list = $('message-list');
-  state.manualReading = list.scrollHeight - list.clientHeight - list.scrollTop > 40;
-});
 $('live-monitor').addEventListener('toggle', () => { if (!$('live-monitor').open) $('remote-audio').pause(); });
 void loadWorkspaceSettings();
 
@@ -850,7 +943,6 @@ $('question-input').addEventListener('keydown', event => {
   }
 });
 $('clear-chat').addEventListener('click', resetConversation);
-$('follow-reading').addEventListener('click', () => { if (state.peer?.phase === 'connected') void state.peer.send(receiver.connect()).catch(() => {}); state.manualReading = false; $('message-list').scrollTop = $('message-list').scrollHeight; });
 $('cancel-model').addEventListener('click', () => cancelModelRequests());
 $('retry-model').addEventListener('click', () => {
   if (!state.retryRequest || state.modelPending) return;
