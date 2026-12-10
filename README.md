@@ -4,7 +4,7 @@ PAIRO 是一个同时在电脑和手机上使用的会议助手。电脑负责�
 
 你可以把它当作一份不断更新的发言提示：会议投屏留在电脑，回答留在手边的手机。准备完成后，电脑端可以收进右下角托盘，使用快捷键操作，不会自动弹出回答或朗读。
 
-**当前正式发行包：v0.5.0，协议 5；当前源码：0.5.0 开发构建，协议 6。** 源码新增 sherpa-onnx 后台语音识别、手动提交语音快捷键和手机实时预览，参阅 [本轮源码更新](docs/changes-2026-12.md)。当前源码构建不能与现有正式包混用。 电脑负责模型、上下文和本地知识库，手机用于提词阅读；电脑与手机必须同时更新到本版，早期 0.5.0 开发构建也需更新。
+**当前版本：v0.5.1，协议 6。电脑与手机须同时更新。** 源码新增 sherpa-onnx 后台语音识别、手动提交语音快捷键和手机实时预览，参阅 [本轮源码更新](docs/changes-2026-12.md)。本版不能与旧协议 5 端混用。 电脑负责模型、上下文和本地知识库，手机用于提词阅读；电脑与手机必须同时更新到本版，早期 0.5.0 开发构建也需更新。
 
 ## 1. 下载到电脑和手机
 
@@ -12,13 +12,13 @@ PAIRO 是一个同时在电脑和手机上使用的会议助手。电脑负责�
 
 | 在哪里使用 | 下载哪个文件 | 下载后怎么做 |
 | --- | --- | --- |
-| Windows 电脑，方便直接打开 | [Windows EXE](https://github.com/BuanDesu/PAIRO-Meeting-Assistant-Public/releases/download/v0.5.0/Pairo-Meeting-Copilot-0.5.0-win-x64.exe) | 放到自己可写的文件夹，双击运行 |
-| Windows 电脑，希望以后打开更快 | [Windows ZIP](https://github.com/BuanDesu/PAIRO-Meeting-Assistant-Public/releases/download/v0.5.0/Pairo-Meeting-Copilot-0.5.0-win-x64-folder.zip) | 先完整解压，再双击里面的 `Pairo Meeting Copilot.exe` |
-| Android 手机 | [Android APK](https://github.com/BuanDesu/PAIRO-Meeting-Assistant-Public/releases/download/v0.5.0/Pairo-Meeting-Copilot-0.5.0-android.apk) | 在手机打开文件，按系统提示允许安装 |
+| Windows 电脑，方便直接打开 | [Windows EXE](https://github.com/BuanDesu/PAIRO-Meeting-Assistant-Public/releases/download/v0.5.1/Pairo-Meeting-Copilot-0.5.1-win-x64.exe) | 放到自己可写的文件夹，双击运行 |
+| Windows 电脑，希望以后打开更快 | [Windows ZIP](https://github.com/BuanDesu/PAIRO-Meeting-Assistant-Public/releases/download/v0.5.1/Pairo-Meeting-Copilot-0.5.1-win-x64-folder.zip) | 先完整解压，再双击里面的 `Pairo Meeting Copilot.exe` |
+| Android 手机 | [Android APK](https://github.com/BuanDesu/PAIRO-Meeting-Assistant-Public/releases/download/v0.5.1/Pairo-Meeting-Copilot-0.5.1-android.apk) | 在手机打开文件，按系统提示允许安装 |
 
 电脑版 EXE 和 ZIP 任选一种；手机还需要安装 APK。
 
-[查看完整发布页](https://github.com/BuanDesu/PAIRO-Meeting-Assistant-Public/releases/tag/v0.5.0) · [文件完整性校验](https://github.com/BuanDesu/PAIRO-Meeting-Assistant-Public/releases/download/v0.5.0/SHA256SUMS.txt)
+[查看完整发布页](https://github.com/BuanDesu/PAIRO-Meeting-Assistant-Public/releases/tag/v0.5.0) · [文件完整性校验](https://github.com/BuanDesu/PAIRO-Meeting-Assistant-Public/releases/download/v0.5.1/SHA256SUMS.txt)
 
 仓库已改用 **PAIRO-Meeting-Assistant** 名称；下载文件仍沿用 `Pairo-Meeting-Copilot` 命名，程序名称和已有配置保持兼容。Windows 程序目前没有代码签名证书。
 
